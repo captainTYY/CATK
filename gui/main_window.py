@@ -1189,6 +1189,9 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._log(f'Pre-scan warning: {exc}')
 
+        if needs_dbc:
+            self._apply_auto_channel_map()
+
         self._update_measurement_tab()
         self._update_action_states()
         self._update_status(
@@ -1643,6 +1646,72 @@ class MainWindow(QMainWindow):
         ):
             return self._prescan_cache[3]
         return {}
+
+    def _apply_auto_channel_map(self) -> bool:
+        """Zero-config decoding: assign each channel the best pool database.
+
+        Channel numbering differs between recorders (the same segment is
+        ``CAN 2`` in one log and ``CAN 4`` in another), so this runs on every
+        measurement open — a saved mapping must not outlive its log — and on
+        the decode path when no database is configured yet (``--config``
+        startup restore). Manual Database Manager assignments made afterwards
+        apply until the next measurement is opened. Disable by setting
+        ``auto_channel_map`` = false in the user settings file.
+        """
+        from gui.auto_channel_map import (
+            DEFAULT_DBC_DIR,
+            DEFAULT_GLOB,
+            SETTING_DBC_DIR,
+            SETTING_ENABLED,
+            SETTING_GLOB,
+            auto_map_channel_config,
+        )
+        if not read_setting(self._user_settings_path, SETTING_ENABLED, True):
+            return False
+        dbc_dir = Path(read_setting(
+            self._user_settings_path, SETTING_DBC_DIR, str(DEFAULT_DBC_DIR)))
+        # Coexistence guard: a manually configured project (e.g. the E702
+        # telemetry entry with its own TestLog database) must keep its
+        # configuration. Auto-mapping only takes over when nothing is
+        # configured yet, or when the current configuration was itself
+        # auto-generated from this pool.
+        current = self.channel_config
+        if not current.is_empty():
+            try:
+                pool_root = dbc_dir.resolve()
+                paths = current.all_dbc_paths()
+                from_pool = paths and all(
+                    Path(p).resolve().is_relative_to(pool_root) for p in paths)
+            except OSError:
+                from_pool = False
+            if not from_pool:
+                return False
+        cache = self._prescan_cache
+        if cache is None or cache[0] != self.measurement_path:
+            # Called before a pre-scan ran (config restore): scan now.
+            try:
+                scan = prescan_measurement(self.measurement_path, progress=self._log)
+            except Exception as exc:
+                self._log(f'Auto channel map: pre-scan failed: {exc}')
+                return False
+            if not scan:
+                return False
+            self._prescan_cache = (
+                self.measurement_path, scan.channels, scan.ids_per_channel,
+                scan.lengths_per_channel,
+            )
+            cache = self._prescan_cache
+        result = auto_map_channel_config(
+            cache[1], cache[2],
+            dbc_dir=dbc_dir,
+            glob_pattern=read_setting(self._user_settings_path, SETTING_GLOB, DEFAULT_GLOB),
+        )
+        if result is None:
+            return False
+        config, report = result
+        self.channel_config = config
+        self._log('Auto channel map: ' + '; '.join(report))
+        return True
 
     def choose_dbc(self) -> None:
         """Open the DBC Manager dialog to assign DBCs to channels."""
@@ -2761,6 +2830,11 @@ class MainWindow(QMainWindow):
             return
         from core.cloud_blf import read_metadata
         embedded = Path(cfg_mpath).suffix.lower() == '.blf' and read_metadata(cfg_mpath)[0] is not None
+        if not embedded and dbc_required_for(cfg_mpath) and self.channel_config.is_empty():
+            # Zero-config path: try the auto channel map before declaring the
+            # configuration incomplete — the startup configs ship empty on
+            # purpose so each log gets a mapping of its own.
+            self._apply_auto_channel_map()
         if dbc_required_for(cfg_mpath) and self.channel_config.is_empty() and not embedded:
             QMessageBox.warning(
                 self, 'Incomplete configuration',
@@ -2800,6 +2874,10 @@ class MainWindow(QMainWindow):
         # Database required only for CAN-raw formats
         from core.cloud_blf import read_metadata
         embedded = Path(mpath).suffix.lower() == '.blf' and read_metadata(mpath)[0] is not None
+        if not embedded and dbc_required_for(mpath) and self.channel_config.is_empty():
+            # Zero-config path: map channels from the local database pool so
+            # the "No database configured" prompt never fires for pool logs.
+            self._apply_auto_channel_map()
         if dbc_required_for(mpath) and self.channel_config.is_empty() and not embedded:
             reply = QMessageBox.question(
                 self, 'No database configured',

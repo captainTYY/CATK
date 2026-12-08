@@ -15,7 +15,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 APP_NAME    = "CATK"
-APP_VERSION = "v00.02.02+tony.playback.36"
+APP_VERSION = "v00.02.02+tony.playback.37"
 
 
 def main() -> int:
