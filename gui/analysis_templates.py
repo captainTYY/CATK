@@ -161,10 +161,8 @@ class TemplateMenu(QToolButton):
             if not profile:
                 return False
             from core.project_config import save_project
-            from core.bus_types import encode_key
             project = {**deepcopy(window.project), 'analysis_templates': library}
-            channels = {'name': window.channel_config.name,
-                        'channels': {encode_key(key): value for key, value in window.channel_config.channels.items()}}
+            channels = window.channel_config.to_dict()
             save_project(profile, project, channels, window.playback.to_config())
             window._project_profile_path = str(Path(profile).resolve())
         else:

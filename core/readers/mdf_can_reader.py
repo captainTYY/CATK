@@ -653,8 +653,7 @@ class MDFCANReader:
                         discovered = bus_channels.get(bus.value, ())
                         concrete = []
                         for channel in discovered:
-                            path = channel_config.dbc_path_for(bus, int(channel))
-                            if path:
+                            for path in channel_config.dbc_paths_for(bus, int(channel)):
                                 concrete.append((path, int(channel)))
                         if concrete:
                             databases[bus.value] = list(dict.fromkeys(concrete))
@@ -1460,8 +1459,10 @@ class MDFCANReader:
                 # for one only raises — and would do so once per signal.
                 # asammdf's own display names already named the message in
                 # that case; fall through to the synthetic name instead.
-                assigned = channel_config.dbc_path_for(bus, number)
-                if assigned and Path(assigned).suffix.lower() != ".ldf":
+                assigned_paths = channel_config.dbc_paths_for(bus, number)
+                if assigned_paths and any(
+                    Path(p).suffix.lower() != ".ldf" for p in assigned_paths
+                ):
                     decoder = channel_config.decoder_for(bus, number)
                     if decoder is not None:
                         from core.vectorized_decoder import VectorizedDBC

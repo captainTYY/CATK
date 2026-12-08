@@ -196,8 +196,8 @@ def test_save_preserves_channel_config(window, monkeypatch, tmp_path, sample_dbc
 
     data = json.loads(out.read_text())
     assert data['channel_config']['name'] == 'Truck'
-    # Bus-prefixed key, matching the .osvanta_ch encoding.
-    assert data['channel_config']['channels']['CAN:1'] == str(sample_dbc_path)
+    # Bus-prefixed key, matching the .osvanta_ch v4 encoding.
+    assert data['channel_config']['channels']['CAN:1'] == [str(sample_dbc_path)]
 
 
 # ---------------------------------------------------------------------------

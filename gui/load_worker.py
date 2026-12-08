@@ -876,14 +876,27 @@ class LoadWorker(QObject):
             # Signal-less groups (e.g. raw UDS diagnostic frames) are counted
             # separately — they are not decode failures.
             group_size = end - start
+            owner = (
+                decoder.decoder_for_id(arb_id, arb_id > 0x7FF)
+                if hasattr(decoder, 'decoder_for_id')
+                else decoder
+            ) or decoder
             if has_results:
-                decoder.stats['decode_success'] = (
-                    decoder.stats.get('decode_success', 0) + group_size
+                owner.stats['decode_success'] = (
+                    owner.stats.get('decode_success', 0) + group_size
                 )
+                if owner is not decoder:
+                    decoder.stats['decode_success'] = (
+                        decoder.stats.get('decode_success', 0) + group_size
+                    )
             elif not message.signals:
-                decoder.stats['decoded_no_signals'] = (
-                    decoder.stats.get('decoded_no_signals', 0) + group_size
+                owner.stats['decoded_no_signals'] = (
+                    owner.stats.get('decoded_no_signals', 0) + group_size
                 )
+                if owner is not decoder:
+                    decoder.stats['decoded_no_signals'] = (
+                        decoder.stats.get('decoded_no_signals', 0) + group_size
+                    )
                 no_signals_total += group_size
 
             decoded_total  += group_size

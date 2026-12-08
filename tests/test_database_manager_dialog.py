@@ -100,8 +100,8 @@ def test_existing_assignments_round_trip_through_the_dialog(
     dialog, sample_dbc_path, sample_ldf_path
 ):
     assert dialog.result_config().channels == {
-        CAN1: str(sample_dbc_path),
-        LIN1: str(sample_ldf_path),
+        CAN1: [str(sample_dbc_path)],
+        LIN1: [str(sample_ldf_path)],
     }
 
 
@@ -440,3 +440,64 @@ def test_refresh_restores_the_button_when_it_fails(
         assert QApplication.overrideCursor() is None
     finally:
         dialog.close()
+
+
+def test_two_rows_same_channel_merge_in_order_and_move_swaps_priority(qapp, tmp_path):
+    template = (
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ {id} Msg{id}: 8 ECU\n SG_ Sig{id} : 0|8@1+ (1,0) [0|255] "" ECU\n'
+    )
+    db_a = tmp_path / "a.dbc"
+    db_b = tmp_path / "b.dbc"
+    db_a.write_text(template.format(id=0x100))
+    db_b.write_text(template.format(id=0x200))
+
+    dlg = DBCManagerDialog(
+        channel_config=ChannelConfig(channels={CAN1: [str(db_a), str(db_b)]}),
+        channels_in_file=[CAN1, CAN2],
+        ids_per_channel={CAN1: {0x100, 0x200}, CAN2: {0x300}},
+    )
+    try:
+        assert dlg.result_config().channels == {CAN1: [str(db_a), str(db_b)]}
+        assert dlg.id_conflict_warnings() == []
+        assert not dlg._conflict_banner.isVisible()
+
+        # Move second row up -> priority flips
+        dlg.move_row(dlg._rows[1], -1)
+        assert dlg.result_config().channels == {CAN1: [str(db_b), str(db_a)]}
+    finally:
+        dlg.close()
+
+
+def test_overlapping_ids_on_same_channel_trigger_conflict_advisory(qapp, tmp_path):
+    template = (
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ {id1} MsgA: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|255] "" ECU\n'
+        'BO_ {id2} MsgB: 8 ECU\n SG_ SigB : 0|8@1+ (1,0) [0|255] "" ECU\n'
+    )
+    db_a = tmp_path / "alpha.dbc"
+    db_b = tmp_path / "beta.dbc"
+    db_a.write_text(template.format(id1=0x100, id2=0x101))
+    db_b.write_text(template.format(id1=0x101, id2=0x200))
+
+    dlg = DBCManagerDialog(
+        channel_config=ChannelConfig(channels={CAN1: [str(db_a), str(db_b)]}),
+        channels_in_file=[CAN1, CAN2],
+        ids_per_channel={CAN1: {0x100, 0x101, 0x200}, CAN2: {0x300}},
+    )
+    try:
+        warnings = dlg.id_conflict_warnings()
+        assert len(warnings) == 1
+        assert "beta.dbc" in warnings[0]
+        assert "0x101" in warnings[0]
+        assert dlg._conflict_banner.isVisibleTo(dlg) or dlg._conflict_banner.text()
+        assert dlg._rows[1]._conflict_lbl.text() == "⚠ 1 overlap"
+        assert dlg._rows[0]._conflict_lbl.text() == ""
+
+        # Move second row to CAN 2 -> conflict disappears
+        _assign(dlg._rows[1], CAN2)
+        assert dlg.id_conflict_warnings() == []
+        assert dlg._conflict_banner.text() == ""
+        assert dlg._rows[1]._conflict_lbl.text() == ""
+    finally:
+        dlg.close()

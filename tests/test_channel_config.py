@@ -31,7 +31,7 @@ def test_load_legacy_v1(legacy_v1_path):
 
 def test_load_legacy_v1_channel_path(legacy_v1_path):
     cfg = ChannelConfig.load(legacy_v1_path)
-    assert cfg.channels[CAN1] == "C:/fake/engine.dbc"
+    assert cfg.channels[CAN1] == ["C:/fake/engine.dbc"]
 
 
 def test_legacy_canscope_type_still_loads(legacy_v1_path):
@@ -69,14 +69,14 @@ def test_save_round_trip(tmp_path, sample_dbc_path):
 
     loaded = ChannelConfig.load(out)
     assert loaded.name == "Test"
-    assert loaded.channels[CAN1] == str(sample_dbc_path)
+    assert loaded.channels[CAN1] == [str(sample_dbc_path)]
 
 
-def test_save_writes_version_3(tmp_path):
+def test_save_writes_version_4(tmp_path):
     out = tmp_path / "test.osvanta_ch"
     ChannelConfig(name="X", channels={}).save(out)
     data = json.loads(out.read_text())
-    assert data["version"] == 3
+    assert data["version"] == 4
 
 
 def test_save_writes_type_field(tmp_path):
@@ -178,9 +178,10 @@ def test_v2_config_resaves_with_bus_prefixed_keys(tmp_path, sample_dbc_path):
     ChannelConfig.load(legacy).save(out)
 
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["version"] == 3
+    assert data["version"] == 4
     assert list(data["channels"]) == ["CAN:1"]
-    assert ChannelConfig.load(out).channels == {CAN1: str(sample_dbc_path)}
+    assert data["channels"]["CAN:1"] == [str(sample_dbc_path)]
+    assert ChannelConfig.load(out).channels == {CAN1: [str(sample_dbc_path)]}
 
 
 def test_can_and_lin_channel_one_resolve_to_different_databases(tmp_path):
@@ -250,3 +251,63 @@ def test_summary_labels_each_bus(tmp_path, sample_dbc_path):
     summary = cfg.summary()
     assert "CAN 1" in summary
     assert "LIN 1" in summary
+
+
+def test_v3_single_string_loads_and_upgrades_to_v4(tmp_path, sample_dbc_path):
+    v3_file = tmp_path / "v3.osvanta_ch"
+    v3_file.write_text(json.dumps({
+        "type": "osvanta_channel_config",
+        "version": 3,
+        "name": "Legacy v3",
+        "channels": {"CAN:1": str(sample_dbc_path)},
+    }), encoding="utf-8")
+
+    cfg = ChannelConfig.load(v3_file)
+    assert cfg.channels == {CAN1: [str(sample_dbc_path)]}
+    assert cfg.dbc_path_for(BusType.CAN, 1) == str(sample_dbc_path)
+
+    out = tmp_path / "v4.osvanta_ch"
+    cfg.save(out)
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["version"] == 4
+    assert saved["channels"] == {"CAN:1": [str(sample_dbc_path)]}
+
+
+def test_multi_dbc_per_channel_round_trip_and_queries(tmp_path, sample_dbc_path):
+    db_a = str(sample_dbc_path)
+    db_b = str(sample_dbc_path.with_name("sample_lowid.dbc"))
+    cfg = ChannelConfig(
+        name="Multi",
+        channels={CAN1: [db_a, db_b, db_a], CAN2: db_b},
+    )
+    assert cfg.channels[CAN1] == [db_a, db_b]
+    assert cfg.dbc_paths_for(BusType.CAN, 1) == [db_a, db_b]
+    assert cfg.dbc_path_for(BusType.CAN, 1) == db_a
+    assert cfg.all_dbc_paths(BusType.CAN) == [db_a, db_b]
+    assert cfg.databases_for_bus(BusType.CAN) == [(db_a, 1), (db_b, 1), (db_b, 2)]
+    assert f"{sample_dbc_path.name} + sample_lowid.dbc" in cfg.summary()
+
+    out = tmp_path / "multi.osvanta_ch"
+    cfg.save(out)
+    reloaded = ChannelConfig.load(out)
+    assert reloaded.channels == {CAN1: [db_a, db_b], CAN2: [db_b]}
+
+
+def test_add_database_preserves_order_and_invalidate_clears_multi_cache(sample_dbc_path):
+    db_a = str(sample_dbc_path)
+    db_b = str(sample_dbc_path.with_name("sample_lowid.dbc"))
+    cfg = ChannelConfig()
+    cfg.add_database(CAN1, db_a)
+    cfg.add_database(CAN1, db_b)
+    cfg.add_database(CAN1, db_a)
+    assert cfg.channels[CAN1] == [db_a, db_b]
+
+    dec1 = cfg.decoder_for(BusType.CAN, 1)
+    assert dec1 is cfg.decoder_for(BusType.CAN, 1)
+    assert len(cfg._multi_decoder_cache) == 1
+
+    cfg.invalidate_cache()
+    assert len(cfg._decoder_cache) == 0
+    assert len(cfg._multi_decoder_cache) == 0
+    dec2 = cfg.decoder_for(BusType.CAN, 1)
+    assert dec2 is not dec1

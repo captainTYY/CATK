@@ -54,11 +54,11 @@ def test_best_database_per_channel(tmp_path):
     assert result is not None
     config, report = result
     assert config.channels == {
-        (BusType.CAN, 1): str((pool / "DB Alpha.dbc").resolve()),
-        (BusType.CAN, 2): str((pool / "DB Beta.dbc").resolve()),
+        (BusType.CAN, 1): [str((pool / "DB Alpha.dbc").resolve())],
+        (BusType.CAN, 2): [str((pool / "DB Beta.dbc").resolve())],
     }
     assert len(report) == 2
-    assert "CAN 1" in report[0] and "3/4 ids" in report[0]
+    assert "CAN 1" in report[0] and "DB Alpha(3)" in report[0] and "(3/4 ids)" in report[0]
 
 
 def test_channel_below_min_ids_is_left_unassigned(tmp_path):
@@ -69,7 +69,7 @@ def test_channel_below_min_ids_is_left_unassigned(tmp_path):
     assert result is None                                # nothing mappable at all
     relaxed = auto_map_channel_config(channels, ids, dbc_dir=pool, glob_pattern='*.dbc', min_ids=1)
     assert relaxed is not None
-    assert relaxed[0].channels == {(BusType.CAN, 1): str((pool / "DB Alpha.dbc").resolve())}
+    assert relaxed[0].channels == {(BusType.CAN, 1): [str((pool / "DB Alpha.dbc").resolve())]}
 
 
 def test_missing_or_empty_pool_returns_none(tmp_path):
@@ -90,7 +90,7 @@ def test_tie_prefers_larger_database(tmp_path):
         [(BusType.CAN, 5)], {(BusType.CAN, 5): {0x100, 0x101}},
         dbc_dir=pool, glob_pattern='*.dbc', min_ids=2)
     assert result is not None
-    assert result[0].channels[(BusType.CAN, 5)] == str((pool / "DB Big.dbc").resolve())
+    assert result[0].channels[(BusType.CAN, 5)][0] == str((pool / "DB Big.dbc").resolve())
 
 
 def test_lin_channels_are_never_assigned(tmp_path):
@@ -108,4 +108,32 @@ def test_report_counts_use_channel_id_total(tmp_path):
         {(BusType.CAN, 7): {0x200, 0x201, 0x202, 0x300, 0x301}},
         dbc_dir=pool, glob_pattern='*.dbc')
     assert result is not None
-    assert "3/5 ids" in result[1][0]
+    assert "DB Beta(3) (3/5 ids)" in result[1][0]
+
+
+def test_multi_dbc_channel_mounts_all_contributing_dbs_and_skips_shadowed(tmp_path):
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    alpha = (pool / "DB Alpha.dbc").resolve()
+    beta = (pool / "DB Beta.dbc").resolve()
+    gamma = (pool / "DB Shadowed.dbc").resolve()
+    _write_dbc(alpha, [0x100, 0x101, 0x102, 0x103])   # 4 hits
+    _write_dbc(beta, [0x200, 0x201, 0x202])           # 3 hits (disjoint)
+    _write_dbc(gamma, [0x100, 0x101, 0x102])          # 3 hits, 100% shadowed by Alpha
+
+    ids = {(BusType.CAN, 1): {0x100, 0x101, 0x102, 0x103, 0x200, 0x201, 0x202, 0x999}}
+    result = auto_map_channel_config(
+        [(BusType.CAN, 1)], ids, dbc_dir=pool, glob_pattern='*.dbc', min_ids=3
+    )
+    assert result is not None
+    config, report = result
+    assert config.channels[(BusType.CAN, 1)] == [str(alpha), str(beta)]
+    assert str(gamma) not in config.channels[(BusType.CAN, 1)]
+    assert report == ["CAN 1 → DB Alpha(4)+DB Beta(3) (7/8 ids)"]
+
+    capped = auto_map_channel_config(
+        [(BusType.CAN, 1)], ids, dbc_dir=pool, glob_pattern='*.dbc',
+        min_ids=3, max_dbs_per_channel=1,
+    )
+    assert capped is not None
+    assert capped[0].channels[(BusType.CAN, 1)] == [str(alpha)]

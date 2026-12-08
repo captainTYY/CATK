@@ -62,6 +62,12 @@ def _path(value, folder, relative):
     return str((Path(folder) / value).resolve()) if not Path(value).is_absolute() else value
 
 
+def _path_or_paths(value, folder, relative):
+    if isinstance(value, (list, tuple)):
+        return [_path(item, folder, relative) for item in value]
+    return _path(value, folder, relative)
+
+
 def save_project(path, project, channel_config, playback):
     path = Path(path)
     project = normalise_project(project)
@@ -84,7 +90,7 @@ def save_project(path, project, channel_config, playback):
     for source in project['csv_sources']:
         source['path'] = _path(source['path'], path.parent, True)
     channels = copy.deepcopy(channel_config)
-    channels['channels'] = {k: _path(v, path.parent, True) for k, v in channels.get('channels', {}).items()}
+    channels['channels'] = {k: _path_or_paths(v, path.parent, True) for k, v in channels.get('channels', {}).items()}
     defaults = copy.deepcopy(playback)
     defaults['position'] = 0.0
     data = {'kind': PROJECT_KIND, 'schema_version': PROJECT_SCHEMA, 'project': project,
@@ -102,6 +108,6 @@ def load_project(path):
         raise ValueError('Not a CATK/Osvanta project profile')
     data['project'] = normalise_project(data.get('project'), path.parent)
     channels = data.get('channel_config', {})
-    channels['channels'] = {k: _path(v, path.parent, False) for k, v in channels.get('channels', {}).items()}
+    channels['channels'] = {k: _path_or_paths(v, path.parent, False) for k, v in channels.get('channels', {}).items()}
     data['channel_config'] = channels
     return data

@@ -48,7 +48,7 @@ from core.bus_types import (
     encode_key,
     sort_key,
 )
-from core.channel_config import ChannelConfig
+from core.channel_config import ChannelConfig, normalize_channel_paths
 
 
 def _j1939_pgn(frame_id: int) -> int | None:
@@ -155,6 +155,31 @@ class _DBCRow(QWidget):
         self._match_lbl.setFixedWidth(110)
         match_lbl = self._match_lbl   # alias for layout
 
+        # Conflict / overlap badge (hidden unless a higher row owns some IDs)
+        self._conflict_lbl = QLabel()
+        self._conflict_lbl.setStyleSheet("color: #d4a040; font-size: 11px;")
+        self._conflict_lbl.setVisible(False)
+
+        # Priority reorder buttons (↑ / ↓)
+        btn_style = (
+            "QToolButton { color: #b0c0d0; border: 1px solid #4a5a6a;"
+            "  border-radius: 3px; background: #1e2a36; }"
+            "QToolButton:hover { background: #2c3e50; }"
+        )
+        up_btn = QToolButton()
+        up_btn.setText("↑")
+        up_btn.setToolTip("Move up (higher priority)")
+        up_btn.setFixedSize(22, 22)
+        up_btn.setStyleSheet(btn_style)
+        up_btn.clicked.connect(lambda: self._on_move(-1))
+
+        down_btn = QToolButton()
+        down_btn.setText("↓")
+        down_btn.setToolTip("Move down (lower priority)")
+        down_btn.setFixedSize(22, 22)
+        down_btn.setStyleSheet(btn_style)
+        down_btn.clicked.connect(lambda: self._on_move(+1))
+
         # Remove button
         rm_btn = QToolButton()
         rm_btn.setText("×")
@@ -166,13 +191,18 @@ class _DBCRow(QWidget):
         )
         rm_btn.clicked.connect(self._on_remove)
 
+        self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
+
         row = QHBoxLayout(self)
         row.setContentsMargins(4, 2, 4, 2)
         row.addWidget(name_lbl)
         row.addWidget(self.channel_combo)
         row.addWidget(bar)
         row.addWidget(match_lbl)
+        row.addWidget(self._conflict_lbl)
         row.addStretch()
+        row.addWidget(up_btn)
+        row.addWidget(down_btn)
         row.addWidget(rm_btn)
 
     def assigned_channel(self) -> BusChannel | None:
@@ -184,13 +214,37 @@ class _DBCRow(QWidget):
         self._bar.setValue(int(pct * 100))
         self._match_lbl.setText(f'{int(pct*100)}%  {text}')
 
-    def _on_remove(self) -> None:
-        # Signal parent scroll container to remove this row
+    def set_conflict(self, text: str, tooltip: str = "") -> None:
+        if text:
+            self._conflict_lbl.setText(text)
+            self._conflict_lbl.setToolTip(tooltip)
+            self._conflict_lbl.setVisible(True)
+        else:
+            self._conflict_lbl.clear()
+            self._conflict_lbl.setToolTip("")
+            self._conflict_lbl.setVisible(False)
+
+    def _parent_dialog(self) -> DBCManagerDialog | None:
         parent = self.parent()
         while parent and not isinstance(parent, DBCManagerDialog):
             parent = parent.parent()
-        if isinstance(parent, DBCManagerDialog):
-            parent.remove_row(self)
+        return parent if isinstance(parent, DBCManagerDialog) else None
+
+    def _on_channel_changed(self) -> None:
+        dlg = self._parent_dialog()
+        if dlg is not None:
+            dlg._update_conflict_indicators()
+
+    def _on_move(self, delta: int) -> None:
+        dlg = self._parent_dialog()
+        if dlg is not None:
+            dlg.move_row(self, delta)
+
+    def _on_remove(self) -> None:
+        # Signal parent scroll container to remove this row
+        dlg = self._parent_dialog()
+        if dlg is not None:
+            dlg.remove_row(self)
 
 
 class DBCManagerDialog(QDialog):
@@ -227,8 +281,8 @@ class DBCManagerDialog(QDialog):
         """
         super().__init__(parent)
         self.setWindowTitle("Database Manager — Channel Configuration")
-        self.setMinimumWidth(720)
-        self.resize(760, 380)
+        self.setMinimumWidth(760)
+        self.resize(820, 400)
 
         self._channels_in_file = (
             sorted(channels_in_file, key=sort_key) if channels_in_file else []
@@ -278,9 +332,19 @@ class DBCManagerDialog(QDialog):
         self._channel_info.setStyleSheet("color: #a0a060; font-size: 11px; padding: 2px 4px;")
         self._update_channel_info()
 
+        # Conflict advisory banner (shown when two rows on one channel share IDs)
+        self._conflict_banner = QLabel()
+        self._conflict_banner.setWordWrap(True)
+        self._conflict_banner.setStyleSheet(
+            "color: #d4a040; font-size: 11px; padding: 2px 4px;"
+        )
+        self._conflict_banner.setVisible(False)
+
         # Populate existing rows
-        for ch, path in channel_config.channels.items():
-            self._add_row(path, preferred_channel=ch)
+        for ch, paths in channel_config.channels.items():
+            for path in normalize_channel_paths(paths):
+                self._add_row(path, preferred_channel=ch)
+        self._update_conflict_indicators()
 
         # ── Add DBC button ────────────────────────────────────────────────
         add_btn = QPushButton("+ Add Database…")
@@ -330,6 +394,7 @@ class DBCManagerDialog(QDialog):
         main.addWidget(self._channel_info)
         main.addLayout(hdr)
         main.addWidget(scroll, 1)
+        main.addWidget(self._conflict_banner)
         main.addLayout(add_row)
         main.addLayout(btn_row)
 
@@ -367,9 +432,89 @@ class DBCManagerDialog(QDialog):
             key = row.assigned_channel()
             if key is None:
                 continue
-            # Last assignment wins if two rows assign the same channel
-            cfg.channels[key] = row.dbc_path
+            # Preserve row order as priority list per channel
+            cfg.add_database(key, row.dbc_path)
         return cfg
+
+    def _row_frame_ids(self, dbc_path: str) -> frozenset[int]:
+        try:
+            path = Path(dbc_path).resolve()
+            stat = path.stat()
+            ids, _pgn_by_id, _lengths = _load_database_match_data(
+                str(path), stat.st_mtime_ns, stat.st_size
+            )
+            return ids
+        except Exception:
+            return frozenset()
+
+    def _analyze_conflicts(
+        self,
+    ) -> tuple[dict[_DBCRow, tuple[int, list[int], list[str]]], list[str]]:
+        by_channel: dict[BusChannel, list[_DBCRow]] = {}
+        for row in self._rows:
+            ch = row.assigned_channel()
+            if ch is not None:
+                by_channel.setdefault(ch, []).append(row)
+
+        row_conflicts: dict[_DBCRow, tuple[int, list[int], list[str]]] = {}
+        warnings: list[str] = []
+        for ch, rows in by_channel.items():
+            if len(rows) < 2:
+                continue
+            claimed: dict[int, str] = {}
+            for row in rows:
+                name = Path(row.dbc_path).name
+                ids = self._row_frame_ids(row.dbc_path)
+                overlap_ids = sorted(fid for fid in ids if fid in claimed)
+                if overlap_ids:
+                    owners = list(dict.fromkeys(claimed[fid] for fid in overlap_ids))
+                    row_conflicts[row] = (len(overlap_ids), overlap_ids, owners)
+                    sample = ", ".join(
+                        f"0x{fid:08X}" if fid > 0x7FF else f"0x{fid:03X}"
+                        for fid in overlap_ids[:5]
+                    )
+                    if len(overlap_ids) > 5:
+                        sample += ", …"
+                    warnings.append(
+                        f"{channel_label(ch)}: {name} shares {len(overlap_ids)} frame ID(s) "
+                        f"({sample}) with higher-priority {', '.join(owners)}; "
+                        "the higher row takes priority."
+                    )
+                for fid in ids:
+                    claimed.setdefault(fid, name)
+        return row_conflicts, warnings
+
+    def id_conflict_warnings(self) -> list[str]:
+        """Advisory warnings when multiple databases on the same channel share frame IDs."""
+        _row_conflicts, warnings = self._analyze_conflicts()
+        return warnings
+
+    def _update_conflict_indicators(self) -> None:
+        if not hasattr(self, "_conflict_banner"):
+            return
+        row_conflicts, warnings = self._analyze_conflicts()
+        for row in self._rows:
+            info = row_conflicts.get(row)
+            if info:
+                count, overlap_ids, owners = info
+                sample = ", ".join(
+                    f"0x{fid:08X}" if fid > 0x7FF else f"0x{fid:03X}"
+                    for fid in overlap_ids[:5]
+                )
+                if len(overlap_ids) > 5:
+                    sample += ", …"
+                row.set_conflict(
+                    f"⚠ {count} overlap",
+                    f"Overlaps with {', '.join(owners)} ({sample}); higher row takes priority.",
+                )
+            else:
+                row.set_conflict("")
+        if warnings:
+            self._conflict_banner.setText("Priority conflict: " + " | ".join(warnings))
+            self._conflict_banner.setVisible(True)
+        else:
+            self._conflict_banner.clear()
+            self._conflict_banner.setVisible(False)
 
     def compatibility_warnings(self) -> list[str]:
         """
@@ -410,11 +555,23 @@ class DBCManagerDialog(QDialog):
         )
         self._rows.append(row)
         self._rows_layout.addWidget(row)
+        self._update_conflict_indicators()
+
+    def move_row(self, row: _DBCRow, delta: int) -> None:
+        idx = self._rows.index(row)
+        new_idx = idx + delta
+        if not (0 <= new_idx < len(self._rows)):
+            return
+        self._rows[idx], self._rows[new_idx] = self._rows[new_idx], self._rows[idx]
+        self._rows_layout.removeWidget(row)
+        self._rows_layout.insertWidget(new_idx, row)
+        self._update_conflict_indicators()
 
     def remove_row(self, row: _DBCRow) -> None:
         self._rows.remove(row)
         self._rows_layout.removeWidget(row)
         row.deleteLater()
+        self._update_conflict_indicators()
 
     # ── Match quality computation ─────────────────────────────────────────
 
@@ -513,6 +670,7 @@ class DBCManagerDialog(QDialog):
             row.update_match(pct, text)
             if (row.assigned_channel(), row._match_lbl.text()) != before:
                 changed += 1
+        self._update_conflict_indicators()
 
         parts = []
         if changed:
@@ -691,5 +849,7 @@ class DBCManagerDialog(QDialog):
         for row in list(self._rows):
             self.remove_row(row)
         self._name_edit.setText(cfg.name)
-        for ch, dbc_path in cfg.channels.items():
-            self._add_row(dbc_path, preferred_channel=ch)
+        for ch, paths in cfg.channels.items():
+            for dbc_path in normalize_channel_paths(paths):
+                self._add_row(dbc_path, preferred_channel=ch)
+        self._update_conflict_indicators()

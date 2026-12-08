@@ -974,7 +974,7 @@ class MainWindow(QMainWindow):
         ):
             return
         generation = self._debug_generation
-        mappings = dict(self.channel_config.channels)
+        mappings = {k: list(v) for k, v in self.channel_config.channels.items()}
         observed_ids = self._debug_observed_ids()
         self._debug_pending_inspections.append((
             'database',
@@ -1750,6 +1750,10 @@ class MainWindow(QMainWindow):
         for warning in dlg.compatibility_warnings():
             self._log(f'WARNING: {warning}')
             QMessageBox.warning(self, 'Database / bus mismatch', warning)
+        conflict_fn = getattr(dlg, 'id_conflict_warnings', None)
+        if callable(conflict_fn):
+            for warning in conflict_fn():
+                self._log(f'NOTE: {warning}')
 
         if broken:
             names = ', '.join(Path(path).name for path in broken)
@@ -2459,8 +2463,7 @@ class MainWindow(QMainWindow):
         project = normalise_project(self.project)
         if self.store is not None:
             project['default_plot_keys'] = self.plot_panel.plotted_keys()
-        channels = {'name': self.channel_config.name,
-                    'channels': {encode_key(k): v for k, v in self.channel_config.channels.items()}}
+        channels = self.channel_config.to_dict()
         try:
             save_project(path, project, channels, self.playback.to_config())
             analysis_templates.bind_profile(self, path)
@@ -2484,8 +2487,7 @@ class MainWindow(QMainWindow):
         try:
             data = load_project(path)
             config = data['channel_config']
-            channels = ChannelConfig(name=config.get('name', 'Project databases'),
-                                      channels={decode_key(k): v for k, v in config.get('channels', {}).items()})
+            channels = ChannelConfig.from_dict(config, default_name='Project databases')
         except (OSError, ValueError, TypeError, KeyError) as exc:
             QMessageBox.critical(self, 'Open project failed', str(exc))
             return
@@ -2515,15 +2517,7 @@ class MainWindow(QMainWindow):
             'measurement_path': self.measurement_path or self.blf_path,  # canonical key
             'blf_path': self.measurement_path or self.blf_path,  # legacy alias, read by older CANScope versions
             'dbc_path': self.dbc_path,  # legacy single-DBC
-            'channel_config': {
-                'name': self.channel_config.name,
-                # Same "CAN:1" encoding the .osvanta_ch file uses. str() on a
-                # (BusType, int) tuple would write an unparseable repr.
-                'channels': {
-                    encode_key(k): v
-                    for k, v in self.channel_config.channels.items()
-                },
-            },
+            'channel_config': self.channel_config.to_dict(),
             'signals': [
                 {
                     'key':          k,
@@ -2650,15 +2644,7 @@ class MainWindow(QMainWindow):
         # Restore channel_config (new format) or fall back to single-DBC compat
         cfg_ch = data.get('channel_config')
         if cfg_ch and isinstance(cfg_ch, dict):
-            self.channel_config = ChannelConfig(
-                name=cfg_ch.get('name', 'Unnamed'),
-                # decode_key also reads the bare integer keys written by
-                # versions that predate LIN support, as CAN.
-                channels={
-                    decode_key(k): v
-                    for k, v in cfg_ch.get('channels', {}).items()
-                },
-            )
+            self.channel_config = ChannelConfig.from_dict(cfg_ch)
         elif cfg_dbc:
             self.channel_config = ChannelConfig.from_single_dbc(cfg_dbc)
         # ── Parse signals list: supports new dict format and old plain-string format ──

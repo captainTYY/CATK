@@ -74,8 +74,13 @@ def auto_map_channel_config(
     dbc_dir: Path | str = DEFAULT_DBC_DIR,
     glob_pattern: str = DEFAULT_GLOB,
     min_ids: int = DEFAULT_MIN_IDS,
+    max_dbs_per_channel: int | None = None,
 ) -> tuple[ChannelConfig, list[str]] | None:
-    """Assign each CAN channel the pool database with the most ID overlap.
+    """Assign each CAN channel all pool databases meeting *min_ids* in hit order.
+
+    Databases are ranked by ``(-hits, -len(db_ids), str(path))`` and databases
+    that contribute no new frame IDs beyond higher-ranked selections on the
+    same channel are skipped.
 
     Returns ``(config, report_lines)`` — or ``None`` when nothing could be
     assigned (empty/missing pool, no channel reached ``min_ids``).
@@ -87,7 +92,7 @@ def auto_map_channel_config(
     if not pool:
         return None
 
-    mapping: dict[BusChannel, str] = {}
+    mapping: dict[BusChannel, list[str]] = {}
     report: list[str] = []
     for channel in channels:
         if channel[0] is not BusType.CAN:
@@ -95,22 +100,37 @@ def auto_map_channel_config(
         ids = ids_per_channel.get(channel) or set()
         if not ids:
             continue
-        best: tuple[int, int, Path] | None = None
+        candidates: list[tuple[int, int, Path, frozenset[int]]] = []
         for path, db_ids in pool:
-            hits = len(ids & db_ids)
-            if hits == 0:
-                continue
-            # More matching IDs wins; ties prefer the larger database, then
-            # sorted-path order — deterministic across runs.
-            candidate = (hits, len(db_ids), path)
-            if best is None or candidate[:2] > best[:2]:
-                best = candidate
-        if best is None or best[0] < min_ids:
+            matched = frozenset(ids & db_ids)
+            hits = len(matched)
+            if hits >= min_ids:
+                candidates.append((hits, len(db_ids), path, matched))
+        if not candidates:
             continue
-        mapping[channel] = str(best[2])
+        # More matching IDs wins; ties prefer the larger database, then
+        # sorted-path order — deterministic across runs.
+        candidates.sort(key=lambda item: (-item[0], -item[1], str(item[2])))
+
+        selected: list[tuple[int, int, Path]] = []
+        covered: set[int] = set()
+        for hits, db_size, path, matched in candidates:
+            if max_dbs_per_channel is not None and len(selected) >= max_dbs_per_channel:
+                break
+            if not (matched - covered):
+                continue
+            selected.append((hits, db_size, path))
+            covered.update(matched)
+        if not selected:
+            continue
+
+        mapping[channel] = [str(path) for _hits, _size, path in selected]
+        parts = "+".join(
+            f"{_short_dbc_label(path)}({hits})" for hits, _size, path in selected
+        )
         report.append(
-            f"{channel_label(channel)} → {_short_dbc_label(best[2])} "
-            f"({best[0]}/{len(ids)} ids)")
+            f"{channel_label(channel)} → {parts} ({len(covered)}/{len(ids)} ids)"
+        )
 
     if not mapping:
         return None

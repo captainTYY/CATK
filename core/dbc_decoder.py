@@ -608,3 +608,71 @@ class DBCDecoder:
             f"  ID cache entries:   {len(self._candidate_cache):,}",
         ])
         return "\n".join(lines)
+
+
+class MultiDBCDecoder:
+    """
+    Composite decoder routing each frame ID to the highest-priority DBCDecoder
+    that defines it.
+
+    Sub-decoders are checked in sequence order; the first decoder whose
+    ``candidates_for`` returns a non-empty list owns that ``(arb_id, is_extended)``.
+    """
+
+    def __init__(self, decoders: Iterable[DBCDecoder]) -> None:
+        self.decoders: tuple[DBCDecoder, ...] = tuple(decoders)
+        if not self.decoders:
+            raise ValueError("MultiDBCDecoder requires at least one DBCDecoder")
+        self.dbc_path: Path = self.decoders[0].dbc_path
+        self._route_cache: dict[tuple[int, bool], tuple[DBCDecoder | None, list[Any]]] = {}
+        self._choices_cache: dict[tuple[str, str], dict] = {}
+        for sub in reversed(self.decoders):
+            self._choices_cache.update(sub._choices_cache)
+        self.stats = {
+            "candidate_exact": 0,
+            "candidate_masked": 0,
+            "candidate_pgn": 0,
+            "decode_success": 0,
+            "decode_fail": 0,
+            "decoded_no_signals": 0,
+        }
+
+    def _resolve(
+        self, arb_id: int, is_extended: bool
+    ) -> tuple[DBCDecoder | None, list[Any]]:
+        cache_key = (int(arb_id), bool(is_extended))
+        cached = self._route_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        for sub in self.decoders:
+            candidates = sub.candidates_for(arb_id, is_extended)
+            if candidates:
+                resolved = (sub, candidates)
+                self._route_cache[cache_key] = resolved
+                return resolved
+        resolved = (None, [])
+        self._route_cache[cache_key] = resolved
+        return resolved
+
+    def candidates_for(self, arb_id: int, is_extended: bool) -> list[Any]:
+        return self._resolve(arb_id, is_extended)[1]
+
+    def decoder_for_id(self, arb_id: int, is_extended: bool) -> DBCDecoder | None:
+        return self._resolve(arb_id, is_extended)[0]
+
+    def _get_decode_kwargs(self) -> dict[str, Any]:
+        return self.decoders[0]._get_decode_kwargs()
+
+    def decode_frame(self, frame: RawFrame) -> list[DecodedSignalSample]:
+        sub = self.decoder_for_id(frame.arbitration_id, bool(frame.is_extended_id))
+        if sub is None:
+            return []
+        samples = sub.decode_frame(frame)
+        if samples:
+            self.stats["decode_success"] += 1
+        else:
+            self.stats["decode_fail"] += 1
+        return samples
+
+    def diagnostics_text(self) -> str:
+        return "\n\n".join(sub.diagnostics_text() for sub in self.decoders)

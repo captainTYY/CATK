@@ -105,8 +105,8 @@ def channel_rows(store, channel_config) -> list[tuple[str, str, str]]:
     for key in sorted((k for k in keys if k is not None), key=sort_key):
         database = ''
         if channel_config is not None:
-            path = channel_config.dbc_path_for(*key)
-            database = Path(path).name if path else ''
+            paths = channel_config.dbc_paths_for(*key)
+            database = ' + '.join(Path(p).name for p in paths) if paths else ''
         frames = counts.get(key)
         rows.append((channel_label(key), f'{frames:,}' if frames else '', database))
     return rows

@@ -127,12 +127,18 @@ def _databases_for(folder: Path, files: list[Path]) -> tuple[dict[str, str], str
             return {}, f'channel configuration unreadable: {exc}'
         channels = {}
         for key, saved in config.channels.items():
-            path = Path(saved)
-            if not path.exists() and (folder / path.name).exists():
-                path = folder / path.name
-            if not path.exists():
-                return {}, f'database named in the channel configuration is missing: {path.name}'
-            channels[encode_key(key)] = str(path)
+            resolved: list[str] = []
+            for saved_path in saved:
+                path = Path(saved_path)
+                if not path.exists() and (folder / path.name).exists():
+                    path = folder / path.name
+                if not path.exists():
+                    return {}, f'database named in the channel configuration is missing: {path.name}'
+                resolved.append(str(path))
+            if len(resolved) == 1:
+                channels[encode_key(key)] = resolved[0]
+            elif resolved:
+                channels[encode_key(key)] = resolved
         return channels, ''
     if len(databases) > 1:
         return {}, 'several databases and no channel configuration (.osvanta_ch) to assign them'

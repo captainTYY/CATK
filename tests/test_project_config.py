@@ -85,3 +85,14 @@ def test_bad_session_project_keeps_current_project(qapp, monkeypatch, tmp_path):
     assert window.project['name'] == 'Current'
     assert QMessageBox.critical.called
     window.close()
+
+
+def test_project_round_trips_multi_dbc_list_relative_and_absolute(tmp_path):
+    dbc1 = tmp_path / 'db' / 'bd.dbc'
+    dbc2 = tmp_path / 'db' / 'gl.dbc'
+    path = tmp_path / 'profile.json'
+    channels = {'name': 'Multi', 'channels': {'CAN:1': [str(dbc1), str(dbc2)]}}
+    data = save_project(path, {'name': 'KP31'}, channels, {'time_mode': 'wall', 'gap_timeout': 2})
+    assert data['channel_config']['channels']['CAN:1'] == ['db\\bd.dbc', 'db\\gl.dbc'] or data['channel_config']['channels']['CAN:1'] == ['db/bd.dbc', 'db/gl.dbc']
+    loaded = load_project(path)
+    assert loaded['channel_config']['channels']['CAN:1'] == [str(dbc1), str(dbc2)]

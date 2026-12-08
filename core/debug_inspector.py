@@ -18,10 +18,11 @@ from collections import Counter
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Sequence
 
 from core.bus_types import (
     BusChannel,
+    BusType,
     all_channels_key,
     channel_label,
     coerce_channel_key,
@@ -1494,7 +1495,7 @@ def _inspect_ldf(
 
 
 def inspect_databases(
-    channel_mappings: Mapping[BusChannel, str],
+    channel_mappings: Mapping[BusChannel, str | Sequence[str]],
     observed_ids: Mapping[BusChannel, Iterable[int]] | None = None,
 ) -> str:
     """Return a redacted text inspection of configured databases."""
@@ -1507,32 +1508,40 @@ def inspect_databases(
     if not channel_mappings:
         return "\n".join(lines + ["STATUS: WARN - no database configured"])
 
+    from core.channel_config import normalize_channel_paths
     from core.dbc_decoder import DBCDecoder
 
-    channel_mappings = {
-        coerce_channel_key(channel): path
-        for channel, path in channel_mappings.items()
-    }
+    normalized_mappings: dict[BusChannel, list[str]] = {}
+    for channel, raw_paths in channel_mappings.items():
+        paths = normalize_channel_paths(raw_paths)
+        if paths:
+            normalized_mappings[coerce_channel_key(channel)] = paths
     observed = {
         coerce_channel_key(channel): {int(frame_id) for frame_id in frame_ids}
         for channel, frame_ids in (observed_ids or {}).items()
     }
-    unique_paths = list(dict.fromkeys(str(path) for path in channel_mappings.values()))
+    unique_paths = list(dict.fromkeys(
+        path for paths in normalized_mappings.values() for path in paths
+    ))
     path_to_channels: dict[str, list[BusChannel]] = {path: [] for path in unique_paths}
     # Fallbacks are per-bus now: a config can carry both an All-CAN and an
     # All-LIN database, and each only covers its own bus.
-    fallback_paths = {
-        key[0]: path for key, path in channel_mappings.items() if key[1] == 0
-    }
-    for key, path in channel_mappings.items():
-        if key[1] != 0:
-            path_to_channels[str(path)].append(key)
-    for bus, fallback_path in fallback_paths.items():
+    fallback_paths: dict[BusType, list[str]] = {}
+    for key, paths in normalized_mappings.items():
+        if key[1] == 0:
+            fallback_paths[key[0]] = paths
+        else:
+            for path in paths:
+                path_to_channels[path].append(key)
+    for bus, fpaths in fallback_paths.items():
         for channel in observed:
-            if channel[0] == bus and channel not in channel_mappings:
-                path_to_channels[str(fallback_path)].append(channel)
+            if channel[0] == bus and channel not in normalized_mappings:
+                for fallback_path in fpaths:
+                    path_to_channels[fallback_path].append(channel)
 
-    fallback_by_path = {path: bus for bus, path in fallback_paths.items()}
+    fallback_by_path = {
+        path: bus for bus, fpaths in fallback_paths.items() for path in fpaths
+    }
     overall = "PASS"
     for raw_path in unique_paths:
         path = Path(raw_path)
