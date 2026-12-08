@@ -197,24 +197,24 @@ def database_message_lengths(db_path: str) -> dict[int, int]:
 
 def database_message_metadata(
     db_path: str,
-) -> tuple[dict[int, int], dict[int, tuple[str, frozenset[str]]]]:
-    """Return ``({frame_id: length}, {frame_id: (message_name, frozenset(signal_names))})``."""
+) -> tuple[dict[int, int], dict[int, tuple[str, frozenset[tuple]]]]:
+    """Return ``({frame_id: length}, {frame_id: (message_name, frozenset(signal_sigs))})``."""
     if Path(db_path).suffix.lower() == '.ldf':
         # canmatrix rather than cantools: an LDF reaches the decoder as
         # converted DBC text, but reading its frames directly avoids paying
         # for the conversion just to list IDs.
         lengths: dict[int, int] = {}
-        signatures: dict[int, tuple[str, frozenset[str]]] = {}
+        signatures: dict[int, tuple[str, frozenset[tuple]]] = {}
         for frame in _ldf_matrix(db_path).frames:
             fid = int(frame.arbitration_id.id) & 0x1FFFFFFF
             lengths[fid] = int(frame.size)
             signatures[fid] = (
                 str(frame.name),
-                frozenset(str(sig.name) for sig in getattr(frame, "signals", ())),
+                frozenset((str(sig.name),) for sig in getattr(frame, "signals", ())),
             )
         return lengths, signatures
 
-    from core.dbc_decoder import load_database_file
+    from core.dbc_decoder import load_database_file, message_signal_signatures
     db, _load_messages = load_database_file(db_path, strict_first=False)
     lengths = {}
     signatures = {}
@@ -223,7 +223,7 @@ def database_message_metadata(
         lengths[fid] = int(message.length)
         signatures[fid] = (
             str(message.name),
-            frozenset(sig.name for sig in getattr(message, "signals", ())),
+            message_signal_signatures(message),
         )
     return lengths, signatures
 

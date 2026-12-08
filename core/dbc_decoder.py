@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Hashable, Iterable
+from typing import Any, Hashable, Iterable, Sequence
 import inspect
 import math
 import xml.etree.ElementTree as ET
@@ -414,46 +414,80 @@ def _decode_message_samples(
     return [], "fail"
 
 
-def _merge_same_name_messages(primary: Any, others: Iterable[Any]) -> Any | None:
-    """
-    Combine *primary* with extra signals from *others* sharing ``message.name``.
+def dbc_labeled_message_name(message_name: str, dbc_label: str) -> str:
+    """Disambiguate overlapping messages that differ across DBC files."""
+    return f"{message_name} [{dbc_label}]"
 
-    Higher-priority definitions in *primary* (and earlier *others*) always win
-    for any shared signal name. Multiplexed or container messages are not merged.
-    Returns ``None`` when no extra signals exist or a merged message cannot be built.
-    """
-    if getattr(primary, "is_container", False) or primary.is_multiplexed():
-        return None
 
-    seen_names: set[str] = {sig.name for sig in getattr(primary, "signals", [])}
-    merged_signals = list(getattr(primary, "signals", []))
-    max_length = int(getattr(primary, "length", 0) or 0)
+def short_dbc_labels(paths: Sequence[str | Path]) -> list[str]:
+    """Return short, unique display labels for an ordered list of database paths."""
+    stems = [Path(p).stem for p in paths]
+    if len(stems) <= 1:
+        return stems
 
-    for msg in others:
-        if getattr(msg, "name", None) != primary.name:
-            continue
-        if getattr(msg, "is_container", False) or msg.is_multiplexed():
-            continue
-        for sig in getattr(msg, "signals", []):
-            if sig.name not in seen_names:
-                seen_names.add(sig.name)
-                merged_signals.append(sig)
-        max_length = max(max_length, int(getattr(msg, "length", 0) or 0))
+    token_lists = [stem.split() for stem in stems]
+    common = set(token_lists[0])
+    for tokens in token_lists[1:]:
+        common &= set(tokens)
 
-    if len(merged_signals) == len(getattr(primary, "signals", [])):
-        return None
+    diff_lists = [[t for t in tokens if t not in common] for tokens in token_lists]
+    non_ver_lists = [
+        [
+            t for t in diff
+            if not (len(t) >= 2 and t[0] in ("V", "v") and any(c.isdigit() for c in t))
+        ]
+        for diff in diff_lists
+    ]
 
-    try:
-        return cantools.database.can.Message(
-            frame_id=primary.frame_id,
-            name=primary.name,
-            length=max_length,
-            signals=merged_signals,
-            is_extended_frame=bool(getattr(primary, "is_extended_frame", False)),
-            strict=False,
+    for candidate_lists in (non_ver_lists, diff_lists):
+        if all(candidate_lists):
+            labels = [" ".join(tokens) for tokens in candidate_lists]
+            if len(set(labels)) == len(labels):
+                return labels
+
+    if len(set(stems)) == len(stems):
+        return stems
+
+    parent_labels = [f"{Path(p).parent.name}/{Path(p).stem}" for p in paths]
+    if len(set(parent_labels)) == len(parent_labels):
+        return parent_labels
+
+    return [f"{stem} #{idx + 1}" for idx, stem in enumerate(stems)]
+
+
+def message_signal_signatures(message: Any) -> frozenset[tuple]:
+    """Return a hashable structural signature set for every signal in *message*."""
+    return frozenset(
+        (
+            str(sig.name),
+            int(sig.start),
+            int(sig.length),
+            str(getattr(sig, "byte_order", "")),
+            bool(getattr(sig, "is_signed", False)),
+            bool(getattr(sig, "is_float", False)),
+            float(getattr(sig, "scale", 1.0) or 1.0),
+            float(getattr(sig, "offset", 0.0) or 0.0),
+            str(getattr(sig, "unit", None) or ""),
+            bool(getattr(sig, "is_multiplexer", False)),
+            tuple(getattr(sig, "multiplexer_ids", None) or ()),
+            tuple(
+                sorted(
+                    (int(k), str(v))
+                    for k, v in (getattr(sig, "choices", None) or {}).items()
+                )
+            ),
         )
-    except Exception:
-        return None
+        for sig in getattr(message, "signals", ())
+    )
+
+
+def message_signature(message: Any) -> tuple:
+    """Return a structural signature capturing name, length, and all signal definitions."""
+    return (
+        str(getattr(message, "name", "")),
+        int(getattr(message, "length", 0) or 0),
+        tuple(sorted(message_signal_signatures(message))),
+    )
 
 
 class DBCDecoder:
@@ -666,12 +700,11 @@ class DBCDecoder:
 
 class MultiDBCDecoder:
     """
-    Composite decoder routing each frame ID to the highest-priority DBCDecoder
-    that defines it, while merging extra signals from same-named lower-priority
-    messages on the same frame ID.
+    Composite decoder combining multiple DBCDecoder instances on one channel.
 
-    Sub-decoders are checked in sequence order; the first decoder whose
-    ``candidates_for`` returns a non-empty list owns that ``(arb_id, is_extended)``.
+    Frame IDs defined identically (or by a single DBC) resolve to one entry
+    with the plain message name. Frame IDs whose definitions differ across DBCs
+    resolve to one entry per distinct definition, labeled ``<msg> [<label>]``.
     """
 
     def __init__(self, decoders: Iterable[DBCDecoder]) -> None:
@@ -679,10 +712,19 @@ class MultiDBCDecoder:
         if not self.decoders:
             raise ValueError("MultiDBCDecoder requires at least one DBCDecoder")
         self.dbc_path: Path = self.decoders[0].dbc_path
-        self._route_cache: dict[tuple[int, bool], tuple[DBCDecoder | None, list[Any], bool]] = {}
+        self.labels: tuple[str, ...] = tuple(
+            short_dbc_labels([sub.dbc_path for sub in self.decoders])
+        )
+        self._entries_cache: dict[tuple[int, bool], list[tuple[DBCDecoder, Any, str]]] = {}
         self._choices_cache: dict[tuple[str, str], dict] = {}
         for sub in reversed(self.decoders):
             self._choices_cache.update(sub._choices_cache)
+        for sub, label in zip(self.decoders, self.labels):
+            for (msg_name, sig_name), choices in sub._choices_cache.items():
+                if choices:
+                    self._choices_cache[
+                        (dbc_labeled_message_name(msg_name, label), sig_name)
+                    ] = choices
         self.stats = {
             "candidate_exact": 0,
             "candidate_masked": 0,
@@ -692,74 +734,81 @@ class MultiDBCDecoder:
             "decoded_no_signals": 0,
         }
 
-    def _resolve(
+    def resolve_entries(
         self, arb_id: int, is_extended: bool
-    ) -> tuple[DBCDecoder | None, list[Any], bool]:
+    ) -> list[tuple[DBCDecoder, Any, str]]:
+        """
+        Return ``[(sub_decoder, message, display_message_name), ...]`` for *arb_id*.
+        """
         cache_key = (int(arb_id), bool(is_extended))
-        cached = self._route_cache.get(cache_key)
+        cached = self._entries_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        matches: list[tuple[DBCDecoder, list[Any]]] = []
-        for sub in self.decoders:
+        matches: list[tuple[DBCDecoder, str, Any]] = []
+        for sub, label in zip(self.decoders, self.labels):
             candidates = sub.candidates_for(arb_id, is_extended)
             if candidates:
-                matches.append((sub, candidates))
+                matches.append((sub, label, candidates[0]))
 
         if not matches:
-            resolved: tuple[DBCDecoder | None, list[Any], bool] = (None, [], False)
+            result: list[tuple[DBCDecoder, Any, str]] = []
         elif len(matches) == 1:
-            resolved = (matches[0][0], matches[0][1], False)
+            sub, _label, msg = matches[0]
+            result = [(sub, msg, msg.name)]
         else:
-            primary_sub, primary_cands = matches[0]
-            merged = _merge_same_name_messages(
-                primary_cands[0],
-                (cands[0] for _sub, cands in matches[1:]),
-            )
-            if merged is not None:
-                resolved = (primary_sub, [merged, *primary_cands[1:]], True)
+            unique: list[tuple[DBCDecoder, str, Any]] = []
+            seen_sigs: set[tuple] = set()
+            for sub, label, msg in matches:
+                sig = message_signature(msg)
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    unique.append((sub, label, msg))
+            if len(unique) == 1:
+                sub, _label, msg = unique[0]
+                result = [(sub, msg, msg.name)]
             else:
-                resolved = (primary_sub, primary_cands, False)
+                result = [
+                    (sub, msg, dbc_labeled_message_name(msg.name, label))
+                    for sub, label, msg in unique
+                ]
 
-        self._route_cache[cache_key] = resolved
-        return resolved
+        self._entries_cache[cache_key] = result
+        return result
 
     def candidates_for(self, arb_id: int, is_extended: bool) -> list[Any]:
-        return self._resolve(arb_id, is_extended)[1]
+        return [msg for _sub, msg, _name in self.resolve_entries(arb_id, is_extended)]
 
     def decoder_for_id(self, arb_id: int, is_extended: bool) -> DBCDecoder | None:
-        return self._resolve(arb_id, is_extended)[0]
+        entries = self.resolve_entries(arb_id, is_extended)
+        return entries[0][0] if entries else None
 
     def _get_decode_kwargs(self) -> dict[str, Any]:
         return self.decoders[0]._get_decode_kwargs()
 
     def decode_frame(self, frame: RawFrame) -> list[DecodedSignalSample]:
-        sub, candidates, is_merged = self._resolve(
-            frame.arbitration_id, bool(frame.is_extended_id)
-        )
-        if sub is None:
+        entries = self.resolve_entries(frame.arbitration_id, bool(frame.is_extended_id))
+        if not entries:
             return []
-        if not is_merged:
-            samples = sub.decode_frame(frame)
+        if len(entries) == 1:
+            samples = entries[0][0].decode_frame(frame)
             if samples:
                 self.stats["decode_success"] += 1
             else:
                 self.stats["decode_fail"] += 1
             return samples
 
-        samples, status = _decode_message_samples(
-            candidates[0], frame, self._get_decode_kwargs(), self._choices_cache
-        )
-        if status == "success":
-            sub.stats["decode_success"] += 1
+        all_samples: list[DecodedSignalSample] = []
+        for sub, _msg, display_name in entries:
+            samples = sub.decode_frame(frame)
+            for sample in samples:
+                sample.message_name = display_name
+            all_samples.extend(samples)
+        if all_samples:
             self.stats["decode_success"] += 1
-        elif status == "no_signals":
-            sub.stats["decoded_no_signals"] += 1
-            self.stats["decoded_no_signals"] += 1
         else:
-            sub.stats["decode_fail"] += 1
             self.stats["decode_fail"] += 1
-        return samples
+        return all_samples
 
     def diagnostics_text(self) -> str:
         return "\n\n".join(sub.diagnostics_text() for sub in self.decoders)

@@ -477,8 +477,8 @@ class DBCManagerDialog(QDialog):
                         sample += ", …"
                     warnings.append(
                         f"{channel_label(ch)}: {name} shares {len(overlap_ids)} frame ID(s) "
-                        f"({sample}) with higher-priority {', '.join(owners)}; "
-                        "the higher row takes priority."
+                        f"({sample}) with {', '.join(owners)}; "
+                        "differing definitions are shown separately by DBC (identical ones are deduplicated)."
                     )
                 for fid in ids:
                     claimed.setdefault(fid, name)
@@ -505,12 +505,12 @@ class DBCManagerDialog(QDialog):
                     sample += ", …"
                 row.set_conflict(
                     f"⚠ {count} overlap",
-                    f"Overlaps with {', '.join(owners)} ({sample}); higher row takes priority.",
+                    f"Overlaps with {', '.join(owners)} ({sample}); differing definitions are shown separately by DBC.",
                 )
             else:
                 row.set_conflict("")
         if warnings:
-            self._conflict_banner.setText("Priority conflict: " + " | ".join(warnings))
+            self._conflict_banner.setText("ID overlap: " + " | ".join(warnings))
             self._conflict_banner.setVisible(True)
         else:
             self._conflict_banner.clear()

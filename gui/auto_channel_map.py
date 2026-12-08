@@ -56,7 +56,7 @@ def _load_pool_entry(
     resolved_path: str,
     mtime_ns: int,
     file_size: int,
-) -> tuple[frozenset[int], dict[int, tuple[str, frozenset[str]]]]:
+) -> tuple[frozenset[int], dict[int, tuple[str, frozenset[tuple]]]]:
     """Parse IDs and per-message signal signatures once per unchanged pool file."""
     del mtime_ns, file_size
     from core.readers.db_format import database_message_metadata
@@ -66,9 +66,9 @@ def _load_pool_entry(
 
 def _pool_ids(
     dbc_dir: Path, glob_pattern: str
-) -> list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]]:
+) -> list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[tuple]]]]]:
     """Parse the pool once; unreadable files are skipped, not fatal."""
-    pool: list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]] = []
+    pool: list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[tuple]]]]] = []
     for path in sorted(dbc_dir.glob(glob_pattern)):
         try:
             resolved = path.resolve()
@@ -85,18 +85,20 @@ def _pool_ids(
 
 def _contributes_new_content(
     matched: frozenset[int],
-    signatures: dict[int, tuple[str, frozenset[str]]],
+    signatures: dict[int, tuple[str, frozenset[tuple]]],
     covered_ids: set[int],
-    covered_sigs: dict[int, tuple[str, set[str]]],
+    covered_sigs: dict[int, dict[str, set[tuple]]],
 ) -> bool:
     if matched - covered_ids:
         return True
     for fid in matched:
-        existing = covered_sigs.get(fid)
+        existing_by_name = covered_sigs.get(fid)
         candidate = signatures.get(fid)
-        if existing is None or candidate is None:
+        if existing_by_name is None or candidate is None:
             continue
-        if candidate[0] == existing[0] and (candidate[1] - existing[1]):
+        msg_name, sig_tuples = candidate
+        existing_tuples = existing_by_name.get(msg_name)
+        if existing_tuples is None or (sig_tuples - existing_tuples):
             return True
     return False
 
@@ -112,8 +114,8 @@ def auto_map_channel_config(
     """Assign each CAN channel all pool databases meeting *min_ids* in hit order.
 
     Databases are ranked by ``(-hits, -len(db_ids), str(path))`` and databases
-    that contribute neither new frame IDs nor extra signals on same-named
-    overlapping messages beyond higher-ranked selections are skipped.
+    that contribute neither new frame IDs nor differing/extra message
+    definitions beyond higher-ranked selections are skipped.
 
     Returns ``(config, report_lines)`` — or ``None`` when nothing could be
     assigned (empty/missing pool, no channel reached ``min_ids``).
@@ -134,7 +136,7 @@ def auto_map_channel_config(
         if not ids:
             continue
         candidates: list[
-            tuple[int, int, Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]
+            tuple[int, int, Path, frozenset[int], dict[int, tuple[str, frozenset[tuple]]]]
         ] = []
         for path, db_ids, signatures in pool:
             matched = frozenset(ids & db_ids)
@@ -149,7 +151,7 @@ def auto_map_channel_config(
 
         selected: list[tuple[int, int, Path]] = []
         covered_ids: set[int] = set()
-        covered_sigs: dict[int, tuple[str, set[str]]] = {}
+        covered_sigs: dict[int, dict[str, set[tuple]]] = {}
         for hits, db_size, path, matched, signatures in candidates:
             if max_dbs_per_channel is not None and len(selected) >= max_dbs_per_channel:
                 break
@@ -161,11 +163,10 @@ def auto_map_channel_config(
                 sig_entry = signatures.get(fid)
                 if sig_entry is None:
                     continue
-                msg_name, sig_names = sig_entry
-                if fid not in covered_sigs:
-                    covered_sigs[fid] = (msg_name, set(sig_names))
-                elif covered_sigs[fid][0] == msg_name:
-                    covered_sigs[fid][1].update(sig_names)
+                msg_name, sig_tuples = sig_entry
+                covered_sigs.setdefault(fid, {}).setdefault(msg_name, set()).update(
+                    sig_tuples
+                )
         if not selected:
             continue
 

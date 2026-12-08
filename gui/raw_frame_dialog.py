@@ -738,11 +738,27 @@ class RawFrameDialog(QDialog):
             item.addChild(QTreeWidgetItem(_row(name='(no signals)')))
             return
 
+        distinct_names = list(dict.fromkeys(s.message_name for s in samples))
+        if len(distinct_names) <= 1:
+            for s in samples:
+                val_str = f'{s.value} {s.unit}'.strip()
+                child = QTreeWidgetItem(_row(name=s.signal_name, data=val_str))
+                child.setData(0, Qt.ItemDataRole.UserRole, -2)
+                item.addChild(child)
+            return
+
+        groups: dict[str, QTreeWidgetItem] = {}
+        for msg_name in distinct_names:
+            group_item = QTreeWidgetItem(_row(name=msg_name))
+            group_item.setData(0, Qt.ItemDataRole.UserRole, -2)
+            item.addChild(group_item)
+            group_item.setExpanded(True)
+            groups[msg_name] = group_item
         for s in samples:
             val_str = f'{s.value} {s.unit}'.strip()
             child = QTreeWidgetItem(_row(name=s.signal_name, data=val_str))
             child.setData(0, Qt.ItemDataRole.UserRole, -2)
-            item.addChild(child)
+            groups[s.message_name].addChild(child)
 
     # ── Expand / Collapse ─────────────────────────────────────────────────
 

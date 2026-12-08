@@ -305,6 +305,22 @@ class _TimeAxis:
         return self._normalised
 
 
+def _add_decoded_frame_samples(store: SignalStore, samples: list) -> None:
+    """Add one frame's samples to *store*, splitting by message_name when multi-DBC."""
+    first_msg = samples[0].message_name
+    if all(s.message_name == first_msg for s in samples):
+        store.add_samples_direct(samples)
+        return
+    by_msg: dict[str, list] = {}
+    for sample in samples:
+        by_msg.setdefault(sample.message_name, []).append(sample)
+    for idx, group in enumerate(by_msg.values()):
+        store.add_samples_direct(group)
+        if idx > 0:
+            # add_samples_direct increments decoded_frames per call; count 1 per physical frame
+            store.decoded_frames -= 1
+
+
 class LoadWorker(QObject):
     """
     Background worker that reads any measurement file and populates a SignalStore.
@@ -693,10 +709,10 @@ class LoadWorker(QObject):
             f"Bulk decoding {n:,} frames across {total_groups:,} CAN ID groups..."
         )
 
-        # Resolve every group's message before decoding any: whether a
+        # Resolve every group's message(s) before decoding any: whether a
         # message gets one series per J1939 source address depends on all of
         # the frame IDs that matched it.
-        group_matches: list[tuple | None] = []
+        group_matches: list[list[tuple]] = []
         for g in range(total_groups):
             first    = sort_idx[int(boundaries[g])]
             ch_byte  = int(channels_np[first])
@@ -706,7 +722,7 @@ class LoadWorker(QObject):
             ch_key   = as_channel_key(ch, bus)
             if flags_np[first] & (FLAG_ERROR | FLAG_REMOTE):
                 # An error or remote frame: an ID, but no data to decode.
-                group_matches.append(None)
+                group_matches.append([])
                 continue
 
             decoder = (
@@ -714,41 +730,42 @@ class LoadWorker(QObject):
                 or _decoder_map.get((bus, ALL_CHANNELS_NUMBER))
             )
             if decoder is None:
-                group_matches.append(None)
+                group_matches.append([])
                 continue
 
-            vec = vec_dbcs.get(id(decoder))
-            if vec is None:
-                vec = VectorizedDBC(decoder)
-                vec_dbcs[id(decoder)] = vec
+            if hasattr(decoder, 'resolve_entries'):
+                resolved = decoder.resolve_entries(arb_id, is_extended=(arb_id > 0x7FF))
+                entries: list[tuple] = []
+                for owner_dec, message, display_name in resolved:
+                    vec = vec_dbcs.get(id(owner_dec))
+                    if vec is None:
+                        vec = VectorizedDBC(owner_dec)
+                        vec_dbcs[id(owner_dec)] = vec
+                    entries.append((ch_key, arb_id, owner_dec, vec, message, display_name))
+                group_matches.append(entries)
+            else:
+                vec = vec_dbcs.get(id(decoder))
+                if vec is None:
+                    vec = VectorizedDBC(decoder)
+                    vec_dbcs[id(decoder)] = vec
 
-            candidates = vec.get_candidates(arb_id, is_extended=(arb_id > 0x7FF))
-            # Match existing single-decoder behaviour: pick the first candidate.
-            group_matches.append(
-                (ch_key, arb_id, decoder, vec, candidates[0]) if candidates else None
-            )
+                candidates = vec.get_candidates(arb_id, is_extended=(arb_id > 0x7FF))
+                # Match existing single-decoder behaviour: pick the first candidate.
+                group_matches.append(
+                    [(ch_key, arb_id, decoder, vec, candidates[0], candidates[0].name)]
+                    if candidates else []
+                )
 
         split_messages = multi_sender_messages(
-            ((match[0], id(match[4])), match[1])
-            for match in group_matches if match is not None
+            ((entry[0], id(entry[4])), entry[1])
+            for entries in group_matches for entry in entries
         )
 
         for g in range(total_groups):
             start, end = int(boundaries[g]), int(boundaries[g + 1])
-            group_idx  = sort_idx[start:end]
-
-            match = group_matches[g]
-            if match is None:
+            entries = group_matches[g]
+            if not entries:
                 continue
-            ch_key, arb_id, decoder, vec, message = match
-
-            if (ch_key, id(message)) in split_messages:
-                msg_name = source_address_message_name(message.name, arb_id & 0xFF)
-                msg_id   = arb_id
-            else:
-                msg_name = message.name
-                msg_id   = int(getattr(message, 'frame_id', arb_id))
-            msg_dec  = vec.get_message_decoder(message)
 
             # A CAN ID with more frames than one slice is decoded a slice at
             # a time, so no copy of all its frames' data is held at once.
@@ -757,148 +774,169 @@ class LoadWorker(QObject):
                 for s in range(start, end, _DECODE_SLICE_ROWS)
             ]
             in_parts = len(slices) > 1
+            group_size = end - start
 
-            # A frame shorter than the message it matched yields only the
-            # signals that fit in its bytes, as cantools and the CAN Trace
-            # decode it: one past the end gets no value from that frame, not
-            # a zero read from the padding of the fixed 64-byte record.
-            # Counting the shortfall still says why signals are missing —
-            # usually a database meant for a different cluster, on LIN
-            # especially, where unrelated clusters reuse the same low frame
-            # IDs and only the lengths differ.
-            expected_length = int(getattr(message, 'length', 0) or 0)
-            if expected_length:
-                short_rows = sum(
-                    int((dlcs_np[group_idx] < expected_length).sum())
-                    for group_idx in slices
-                )
-                if short_rows:
-                    dlc_short_total += short_rows
-                    dlc_short_names.add(msg_name)
+            any_succeeded = False
+            any_has_results = False
+            any_no_signals = False
+            raw_names: list[str] = []
+            first_msg_name = ""
 
-            # In parts: name -> [ext, own time parts or None, value parts].
-            # A signal valid in every row shares the slices' time parts.
-            parts: dict[str, list] = {}
-            shared_ts: list = []
-            has_results = False
-            failed = False
-            for group_idx in slices:
-                try:
-                    sig_results = msg_dec.decode(
-                        rfs.rows(group_idx), lengths=dlcs_np[group_idx])
-                except Exception:
-                    failed = True
-                    break
-                has_results = has_results or bool(sig_results)
-                ts_arr = timestamps_np[group_idx]
-                if in_parts:
-                    shared_ts.append(store.keep(ts_arr))
+            for ch_key, arb_id, owner_dec, vec, message, base_name in entries:
+                is_split = (ch_key, id(message)) in split_messages
+                if is_split:
+                    msg_name = source_address_message_name(base_name, arb_id & 0xFF)
+                    msg_id   = arb_id
+                else:
+                    msg_name = base_name
+                    msg_id   = int(getattr(message, 'frame_id', arb_id))
+                msg_dec  = vec.get_message_decoder(message)
 
-                for sig_name, (ext, numeric_arr) in sig_results.items():
-                    # Slow-path decode and vectorized multiplexing represent
-                    # inactive/failed rows as NaN.  Do not materialize those rows
-                    # in SignalStore; asammdf and cantools expose sparse branch
-                    # series containing only timestamps where the signal exists.
-                    valid_mask = ~np.isnan(numeric_arr)
-                    if in_parts:
-                        entry = parts.setdefault(sig_name, [ext, None, []])
-                        all_valid = bool(valid_mask.all())
-                        if not all_valid and entry[1] is None:
-                            # Its own time parts from here on, the earlier
-                            # (all-valid) slices' shared ones first.
-                            entry[1] = list(shared_ts[:-1])
-                        if entry[1] is not None:
-                            entry[1].append(
-                                shared_ts[-1] if all_valid
-                                else store.keep(ts_arr[valid_mask])
-                            )
-                        entry[2].append(store.keep(
-                            numeric_arr if all_valid else numeric_arr[valid_mask]
-                        ))
-                        continue
-                    if not valid_mask.any():
-                        continue
-                    if valid_mask.all():
-                        signal_ts = ts_arr
-                    else:
-                        signal_ts = ts_arr[valid_mask]
-                        numeric_arr = numeric_arr[valid_mask]
-                    raw_values = _choice_labels(
-                        ext.choices, numeric_arr, scale=ext.scale, offset=ext.offset
+                # A frame shorter than the message it matched yields only the
+                # signals that fit in its bytes, as cantools and the CAN Trace
+                # decode it: one past the end gets no value from that frame, not
+                # a zero read from the padding of the fixed 64-byte record.
+                # Counting the shortfall still says why signals are missing —
+                # usually a database meant for a different cluster, on LIN
+                # especially, where unrelated clusters reuse the same low frame
+                # IDs and only the lengths differ.
+                expected_length = int(getattr(message, 'length', 0) or 0)
+                if expected_length:
+                    short_rows = sum(
+                        int((dlcs_np[group_idx] < expected_length).sum())
+                        for group_idx in slices
                     )
+                    if short_rows:
+                        dlc_short_total += short_rows
+                        dlc_short_names.add(msg_name)
+
+                # In parts: name -> [ext, own time parts or None, value parts].
+                # A signal valid in every row shares the slices' time parts.
+                parts: dict[str, list] = {}
+                shared_ts: list = []
+                has_results = False
+                failed = False
+                for group_idx in slices:
+                    try:
+                        sig_results = msg_dec.decode(
+                            rfs.rows(group_idx), lengths=dlcs_np[group_idx])
+                    except Exception:
+                        failed = True
+                        break
+                    has_results = has_results or bool(sig_results)
+                    ts_arr = timestamps_np[group_idx]
+                    if in_parts:
+                        shared_ts.append(store.keep(ts_arr))
+
+                    for sig_name, (ext, numeric_arr) in sig_results.items():
+                        # Slow-path decode and vectorized multiplexing represent
+                        # inactive/failed rows as NaN.  Do not materialize those rows
+                        # in SignalStore; asammdf and cantools expose sparse branch
+                        # series containing only timestamps where the signal exists.
+                        valid_mask = ~np.isnan(numeric_arr)
+                        if in_parts:
+                            entry = parts.setdefault(sig_name, [ext, None, []])
+                            all_valid = bool(valid_mask.all())
+                            if not all_valid and entry[1] is None:
+                                # Its own time parts from here on, the earlier
+                                # (all-valid) slices' shared ones first.
+                                entry[1] = list(shared_ts[:-1])
+                            if entry[1] is not None:
+                                entry[1].append(
+                                    shared_ts[-1] if all_valid
+                                    else store.keep(ts_arr[valid_mask])
+                                )
+                            entry[2].append(store.keep(
+                                numeric_arr if all_valid else numeric_arr[valid_mask]
+                            ))
+                            continue
+                        if not valid_mask.any():
+                            continue
+                        if valid_mask.all():
+                            signal_ts = ts_arr
+                        else:
+                            signal_ts = ts_arr[valid_mask]
+                            numeric_arr = numeric_arr[valid_mask]
+                        raw_values = _choice_labels(
+                            ext.choices, numeric_arr, scale=ext.scale, offset=ext.offset
+                        )
+                        store.add_series_bulk(
+                            channel      = ch_key,
+                            message_name = msg_name,
+                            message_id   = msg_id,
+                            signal_name  = sig_name,
+                            unit         = ext.unit,
+                            timestamps   = signal_ts,
+                            values       = numeric_arr,
+                            raw_values   = raw_values,
+                            has_labels   = bool(ext.choices),
+                        )
+                if failed:
+                    continue
+
+                for sig_name, (ext, own_ts, value_parts) in parts.items():
+                    count = sum(len(part) for part in value_parts)
+                    if not count:
+                        continue
                     store.add_series_bulk(
                         channel      = ch_key,
                         message_name = msg_name,
                         message_id   = msg_id,
                         signal_name  = sig_name,
                         unit         = ext.unit,
-                        timestamps   = signal_ts,
-                        values       = numeric_arr,
-                        raw_values   = raw_values,
+                        timestamps   = shared_ts if own_ts is None else own_ts,
+                        values       = value_parts,
+                        raw_values   = _choice_labels(
+                            ext.choices, value_parts, count, ext.scale, ext.offset
+                        ),
                         has_labels   = bool(ext.choices),
                     )
-            if failed:
+                del parts, shared_ts
+
+                any_succeeded = True
+                raw_name = getattr(message, 'name', msg_name)
+                raw_names.append(
+                    source_address_message_name(raw_name, arb_id & 0xFF)
+                    if is_split else raw_name
+                )
+                if not first_msg_name:
+                    first_msg_name = msg_name
+
+                # Update decoder stats so diagnostics_text() makes sense.
+                # Signal-less groups (e.g. raw UDS diagnostic frames) are counted
+                # separately — they are not decode failures.
+                if has_results:
+                    owner_dec.stats['decode_success'] = (
+                        owner_dec.stats.get('decode_success', 0) + group_size
+                    )
+                    any_has_results = True
+                elif not message.signals:
+                    owner_dec.stats['decoded_no_signals'] = (
+                        owner_dec.stats.get('decoded_no_signals', 0) + group_size
+                    )
+                    any_no_signals = True
+
+            if not any_succeeded:
                 continue
 
-            for sig_name, (ext, own_ts, value_parts) in parts.items():
-                count = sum(len(part) for part in value_parts)
-                if not count:
-                    continue
-                store.add_series_bulk(
-                    channel      = ch_key,
-                    message_name = msg_name,
-                    message_id   = msg_id,
-                    signal_name  = sig_name,
-                    unit         = ext.unit,
-                    timestamps   = shared_ts if own_ts is None else own_ts,
-                    values       = value_parts,
-                    raw_values   = _choice_labels(
-                        ext.choices, value_parts, count, ext.scale, ext.offset
-                    ),
-                    has_labels   = bool(ext.choices),
-                )
-            del parts, shared_ts
-
-            # Mark these frames as decoded in the raw-frame store
-            nid = rfs._name_to_id.get(msg_name)
+            primary_rfs_name = (
+                raw_names[0] if len(set(raw_names)) == 1 else first_msg_name
+            )
+            # Mark these frames as decoded in the raw-frame store (once per frame group)
+            nid = rfs._name_to_id.get(primary_rfs_name)
             if nid is None:
                 if len(rfs.name_table) <= 65535:
                     nid = len(rfs.name_table)
-                    rfs.name_table.append(msg_name)
-                    rfs._name_to_id[msg_name] = nid
+                    rfs.name_table.append(primary_rfs_name)
+                    rfs._name_to_id[primary_rfs_name] = nid
                 else:
                     nid = 0
             for group_idx in slices:
                 flags_np[group_idx]    |= np.uint8(4)         # decoded bit
                 name_ids_np[group_idx]  = np.uint16(nid)
 
-            # Update decoder stats so diagnostics_text() makes sense.
-            # Signal-less groups (e.g. raw UDS diagnostic frames) are counted
-            # separately — they are not decode failures.
-            group_size = end - start
-            owner = (
-                decoder.decoder_for_id(arb_id, arb_id > 0x7FF)
-                if hasattr(decoder, 'decoder_for_id')
-                else decoder
-            ) or decoder
-            if has_results:
-                owner.stats['decode_success'] = (
-                    owner.stats.get('decode_success', 0) + group_size
-                )
-                if owner is not decoder:
-                    decoder.stats['decode_success'] = (
-                        decoder.stats.get('decode_success', 0) + group_size
-                    )
-            elif not message.signals:
-                owner.stats['decoded_no_signals'] = (
-                    owner.stats.get('decoded_no_signals', 0) + group_size
-                )
-                if owner is not decoder:
-                    decoder.stats['decoded_no_signals'] = (
-                        decoder.stats.get('decoded_no_signals', 0) + group_size
-                    )
+            if any_no_signals and not any_has_results:
                 no_signals_total += group_size
-
             decoded_total  += group_size
             decoded_groups += 1
 
@@ -978,9 +1016,19 @@ class LoadWorker(QObject):
 
         decoded_total = 0
         for i in range(n):
+            flag = int(flags_np[i])
+            if flag & (FLAG_ERROR | FLAG_REMOTE):
+                continue
             ch_byte = int(channels_np[i])
             ch      = None if ch_byte == 255 else ch_byte
-            decoder = decoder_map.get(ch) or decoder_map.get(None)
+            bus     = BusType.LIN if flag & FLAG_LIN else BusType.CAN
+            ch_key  = as_channel_key(ch, bus)
+            decoder = (
+                decoder_map.get(ch_key)
+                or decoder_map.get((bus, ALL_CHANNELS_NUMBER))
+                or decoder_map.get(ch)
+                or decoder_map.get(None)
+            )
             if decoder is None:
                 continue
             data = rfs._read_data(i, min(int(dlcs_np[i]), 64))
@@ -988,16 +1036,22 @@ class LoadWorker(QObject):
                 timestamp=float(timestamps_np[i]),
                 channel=ch,
                 arbitration_id=int(arb_ids_np[i]),
-                is_extended_id=bool(flags_np[i] & 1),
-                is_fd=bool(flags_np[i] & 2),
+                is_extended_id=bool(flag & 1),
+                is_fd=bool(flag & 2),
                 dlc=int(dlcs_np[i]),
                 data=data,
                 direction='Unknown',
             )
             samples = decoder.decode_frame(frame)
             if samples:
-                store.add_samples_direct(samples)
+                if bus is BusType.LIN:
+                    for sample in samples:
+                        sample.channel = ch_key
+                _add_decoded_frame_samples(store, samples)
                 decoded_total += 1
+        if self._channel_config is not None:
+            rfs.decoder = self._channel_config.decoder_for(BusType.CAN, None)
+            rfs.channel_config = self._channel_config
         store.decoded_frames   = decoded_total
         store.unmatched_frames = n - decoded_total
         if store.is_tree_dirty():
@@ -1084,7 +1138,7 @@ class LoadWorker(QObject):
                 decoded     = bool(samples),
             )
             if samples:
-                store.add_samples_direct(samples)
+                _add_decoded_frame_samples(store, samples)
             else:
                 store.unmatched_frames += 1
 

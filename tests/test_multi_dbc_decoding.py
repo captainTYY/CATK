@@ -4,7 +4,7 @@
 #
 # Copyright (c) 2025-2026 Dinakaran Ganesan
 
-"""Tests for channel-level multi-DBC merged decoding."""
+"""Tests for channel-level multi-DBC decoded signal separation and labeling."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,7 +14,7 @@ import can
 
 from core.bus_types import BusType
 from core.channel_config import ChannelConfig
-from core.dbc_decoder import DBCDecoder, MultiDBCDecoder
+from core.dbc_decoder import DBCDecoder, MultiDBCDecoder, short_dbc_labels
 from core.debug_inspector import inspect_databases
 from core.models import RawFrame
 from gui.load_worker import LoadWorker
@@ -59,26 +59,44 @@ def _write_custom_dbc(
 
 
 def _make_pair(tmp_path: Path) -> tuple[Path, Path]:
-    # DBC A defines 0x100 (MsgA_Only) and overlapping 0x200 (Shared_From_A, scale=1)
+    # DBC A: disjoint 0x100, differing overlapping 0x200 (scale=1), identical overlapping 0x400
     db_a = _write_custom_dbc(
         tmp_path / "alpha.dbc",
         [
             (0x100, "MsgA_Only", "SigA", 1, {1: "A_ON"}),
             (0x200, "Shared_Msg", "SharedSig", 1, {5: "FROM_A"}),
+            (0x400, "Same_Msg", "SameSig", 1, {2: "SAME"}),
         ],
     )
-    # DBC B defines 0x300 (MsgB_Only) and overlapping 0x200 (Shared_From_B, scale=10)
+    # DBC B: disjoint 0x300, differing overlapping 0x200 (scale=10), identical overlapping 0x400
     db_b = _write_custom_dbc(
         tmp_path / "beta.dbc",
         [
             (0x300, "MsgB_Only", "SigB", 2, None),
             (0x200, "Shared_Msg", "SharedSig", 10, {5: "FROM_B"}),
+            (0x400, "Same_Msg", "SameSig", 1, {2: "SAME"}),
         ],
     )
     return db_a, db_b
 
 
-def test_multi_dbc_decoder_routes_disjoint_and_overlapping_ids_by_priority(tmp_path):
+def test_short_dbc_labels_distinguishes_names_concisely():
+    kp31 = [
+        "KP31项目 FRZCU 柴油 BD CAN Message list V2.0.6-20260930.dbc",
+        "KP31项目 FRZCU 柴油 EP CAN Message list V2.0.6-20260930.dbc",
+        "KP31项目 FRZCU 柴油 GL CAN Message list V2.0.8-20260930.dbc",
+        "KP31项目 FRZCU 柴油 RE CAN Message list V2.0.4-20260930.dbc",
+    ]
+    assert short_dbc_labels(kp31) == ["BD", "EP", "GL", "RE"]
+    assert short_dbc_labels(["alpha.dbc", "beta.dbc"]) == ["alpha", "beta"]
+    assert short_dbc_labels(["Powertrain V1.dbc", "Powertrain V2.dbc"]) == ["V1", "V2"]
+    assert short_dbc_labels(["dir_a/matrix.dbc", "dir_b/matrix.dbc"]) == [
+        "dir_a/matrix",
+        "dir_b/matrix",
+    ]
+
+
+def test_multi_dbc_decoder_separates_differing_overlaps_and_dedups_identical(tmp_path):
     db_a, db_b = _make_pair(tmp_path)
     dec_a = DBCDecoder(db_a)
     dec_b = DBCDecoder(db_b)
@@ -89,25 +107,32 @@ def test_multi_dbc_decoder_routes_disjoint_and_overlapping_ids_by_priority(tmp_p
     assert multi.decoder_for_id(0x200, False) is dec_a
     assert multi.decoder_for_id(0x7FF, False) is None
     assert multi.candidates_for(0x300, False)[0].name == "MsgB_Only"
-    assert multi._choices_cache[("Shared_Msg", "SharedSig")] == {5: "FROM_A"}
+    assert len(multi.resolve_entries(0x400, False)) == 1
+    assert multi.resolve_entries(0x400, False)[0][2] == "Same_Msg"
+    assert [name for _s, _m, name in multi.resolve_entries(0x200, False)] == [
+        "Shared_Msg [alpha]",
+        "Shared_Msg [beta]",
+    ]
 
     f_a = RawFrame(0.1, 1, 0x100, False, False, 8, bytes([1, 0, 0, 0, 0, 0, 0, 0]), "Rx")
     f_b = RawFrame(0.2, 1, 0x300, False, False, 8, bytes([3, 0, 0, 0, 0, 0, 0, 0]), "Rx")
     f_shared = RawFrame(0.3, 1, 0x200, False, False, 8, bytes([5, 0, 0, 0, 0, 0, 0, 0]), "Rx")
+    f_same = RawFrame(0.4, 1, 0x400, False, False, 8, bytes([2, 0, 0, 0, 0, 0, 0, 0]), "Rx")
 
     s_a = multi.decode_frame(f_a)
     s_b = multi.decode_frame(f_b)
     s_shared = multi.decode_frame(f_shared)
+    s_same = multi.decode_frame(f_same)
+
     assert s_a[0].message_name == "MsgA_Only" and s_a[0].value == "A_ON"
     assert s_b[0].message_name == "MsgB_Only" and s_b[0].numeric_value == 6.0
-    assert s_shared[0].numeric_value == 5.0 and s_shared[0].value == "FROM_A"
-
-    # Reversing priority flips overlapping ID winner to dec_b
-    multi_rev = MultiDBCDecoder([dec_b, dec_a])
-    assert multi_rev.decoder_for_id(0x200, False) is dec_b
-    assert multi_rev._choices_cache[("Shared_Msg", "SharedSig")] == {5: "FROM_B"}
-    s_shared_rev = multi_rev.decode_frame(f_shared)
-    assert s_shared_rev[0].numeric_value == 50.0 and s_shared_rev[0].value == "FROM_B"
+    assert [(s.message_name, s.numeric_value, s.value) for s in s_shared] == [
+        ("Shared_Msg [alpha]", 5.0, "FROM_A"),
+        ("Shared_Msg [beta]", 50.0, "FROM_B"),
+    ]
+    assert [(s.message_name, s.numeric_value, s.value) for s in s_same] == [
+        ("Same_Msg", 2.0, "SAME"),
+    ]
     assert "alpha.dbc" in multi.diagnostics_text() and "beta.dbc" in multi.diagnostics_text()
 
 
@@ -123,6 +148,9 @@ def _write_blf(path: Path) -> None:
         writer.on_message_received(
             can.Message(arbitration_id=0x200, is_extended_id=False, data=[5, 0, 0, 0, 0, 0, 0, 0], timestamp=1.2, channel=0)
         )
+        writer.on_message_received(
+            can.Message(arbitration_id=0x400, is_extended_id=False, data=[2, 0, 0, 0, 0, 0, 0, 0], timestamp=1.3, channel=0)
+        )
 
 
 def _run_load(blf_path: Path, cfg: ChannelConfig):
@@ -135,7 +163,7 @@ def _run_load(blf_path: Path, cfg: ChannelConfig):
     return stores[0]
 
 
-def test_load_worker_vectorized_merges_multiple_dbcs_on_same_channel(tmp_path):
+def test_load_worker_vectorized_splits_differing_overlaps_without_double_counting(tmp_path):
     db_a, db_b = _make_pair(tmp_path)
     blf_path = tmp_path / "merged.blf"
     _write_blf(blf_path)
@@ -144,38 +172,38 @@ def test_load_worker_vectorized_merges_multiple_dbcs_on_same_channel(tmp_path):
     store = _run_load(blf_path, cfg_ab)
     try:
         keys = set(store.all_keys())
-        assert "CH1::MsgA_Only::SigA" in keys
-        assert "CH1::MsgB_Only::SigB" in keys
-        assert "CH1::Shared_Msg::SharedSig" in keys
+        assert keys == {
+            "CH1::MsgA_Only::SigA",
+            "CH1::MsgB_Only::SigB",
+            "CH1::Same_Msg::SameSig",
+            "CH1::Shared_Msg [alpha]::SharedSig",
+            "CH1::Shared_Msg [beta]::SharedSig",
+        }
         assert store.get_series("CH1::MsgA_Only::SigA").values[0] == 1.0
         assert store.get_series("CH1::MsgB_Only::SigB").values[0] == 8.0
-        # Priority 1 = alpha (scale=1)
-        assert store.get_series("CH1::Shared_Msg::SharedSig").values[0] == 5.0
-        assert store.decoded_frames == 3
+        assert store.get_series("CH1::Same_Msg::SameSig").values[0] == 2.0
+        s_alpha = store.get_series("CH1::Shared_Msg [alpha]::SharedSig")
+        s_beta = store.get_series("CH1::Shared_Msg [beta]::SharedSig")
+        assert s_alpha.values[0] == 5.0 and s_alpha.raw_values[0] == "FROM_A"
+        assert s_beta.values[0] == 50.0 and s_beta.raw_values[0] == "FROM_B"
+
+        # 4 physical frames total; must never double-count 0x200
+        assert store.total_frames == 4
+        assert store.decoded_frames == 4
         assert store.unmatched_frames == 0
 
         rfs = store.raw_frame_store
         assert "MsgA_Only" in rfs.name_table
         assert "MsgB_Only" in rfs.name_table
+        assert "Same_Msg" in rfs.name_table
         assert "Shared_Msg" in rfs.name_table
-        assert cfg_ab._decoder_cache[str(db_a)].stats["decode_success"] == 2
-        assert cfg_ab._decoder_cache[str(db_b)].stats["decode_success"] == 1
+        assert cfg_ab._decoder_cache[str(db_a)].stats["decode_success"] == 3
+        assert cfg_ab._decoder_cache[str(db_b)].stats["decode_success"] == 2
         assert "alpha.dbc" in store.diagnostics_text
         assert "beta.dbc" in store.diagnostics_text
     finally:
         if store.raw_frame_store is not None:
             store.raw_frame_store.close()
-
-    # Flip priority -> beta wins 0x200 (scale=10)
-    cfg_ba = ChannelConfig(name="B-first", channels={(BusType.CAN, 1): [str(db_b), str(db_a)]})
-    store_rev = _run_load(blf_path, cfg_ba)
-    try:
-        assert store_rev.get_series("CH1::Shared_Msg::SharedSig").values[0] == 50.0
-        assert cfg_ba._decoder_cache[str(db_b)].stats["decode_success"] == 2
-        assert cfg_ba._decoder_cache[str(db_a)].stats["decode_success"] == 1
-    finally:
-        if store_rev.raw_frame_store is not None:
-            store_rev.raw_frame_store.close()
 
 
 def test_inspector_and_measurement_info_show_multi_dbc_channels(tmp_path):
@@ -197,7 +225,7 @@ def test_inspector_and_measurement_info_show_multi_dbc_channels(tmp_path):
     assert rows == [("CAN 1", "12", "alpha.dbc + beta.dbc")]
 
 
-def test_same_name_overlapping_id_merges_extra_signals_in_decoder_and_load_worker(tmp_path):
+def test_same_name_extra_signals_keep_two_faithful_dbc_sets(tmp_path):
     db_primary = tmp_path / "primary.dbc"
     db_secondary = tmp_path / "secondary.dbc"
     db_primary.write_text(
@@ -221,13 +249,18 @@ def test_same_name_overlapping_id_merges_extra_signals_in_decoder_and_load_worke
     multi = MultiDBCDecoder([DBCDecoder(db_primary), DBCDecoder(db_secondary)])
     frame = RawFrame(0.5, 1, 0x350, False, False, 8, bytes([5, 7, 9, 0, 0, 0, 0, 0]), "Rx")
     samples = multi.decode_frame(frame)
-    by_name = {s.signal_name: s for s in samples}
-    assert set(by_name) == {"SharedSig", "SigOnlyPrimary", "SigOnlySecondary"}
-    assert by_name["SharedSig"].numeric_value == 5.0
-    assert by_name["SharedSig"].value == "PRIMARY_VAL"
-    assert by_name["SigOnlyPrimary"].numeric_value == 7.0
-    assert by_name["SigOnlySecondary"].numeric_value == 9.0
-    assert by_name["SigOnlySecondary"].value == "EXTRA_ON"
+    by_pair = {(s.message_name, s.signal_name): s for s in samples}
+    assert set(by_pair) == {
+        ("FLZCU_1 [primary]", "SharedSig"),
+        ("FLZCU_1 [primary]", "SigOnlyPrimary"),
+        ("FLZCU_1 [secondary]", "SharedSig"),
+        ("FLZCU_1 [secondary]", "SigOnlySecondary"),
+    }
+    assert by_pair[("FLZCU_1 [primary]", "SharedSig")].numeric_value == 5.0
+    assert by_pair[("FLZCU_1 [primary]", "SharedSig")].value == "PRIMARY_VAL"
+    assert by_pair[("FLZCU_1 [secondary]", "SharedSig")].numeric_value == 50.0
+    assert by_pair[("FLZCU_1 [secondary]", "SharedSig")].value == "SECONDARY_VAL"
+    assert by_pair[("FLZCU_1 [secondary]", "SigOnlySecondary")].value == "EXTRA_ON"
 
     blf_path = tmp_path / "flzcu.blf"
     with can.BLFWriter(str(blf_path)) as writer:
@@ -242,22 +275,24 @@ def test_same_name_overlapping_id_merges_extra_signals_in_decoder_and_load_worke
         )
 
     cfg = ChannelConfig(
-        name="MergedSignals",
+        name="SeparateSets",
         channels={(BusType.CAN, 1): [str(db_primary), str(db_secondary)]},
     )
     store = _run_load(blf_path, cfg)
     try:
-        assert store.get_series("CH1::FLZCU_1::SharedSig").values[0] == 5.0
-        assert store.get_series("CH1::FLZCU_1::SigOnlyPrimary").values[0] == 7.0
-        sec_series = store.get_series("CH1::FLZCU_1::SigOnlySecondary")
-        assert sec_series.values[0] == 9.0
-        assert sec_series.raw_values[0] == "EXTRA_ON"
+        assert store.get_series("CH1::FLZCU_1 [primary]::SharedSig").values[0] == 5.0
+        assert store.get_series("CH1::FLZCU_1 [primary]::SigOnlyPrimary").values[0] == 7.0
+        sec_shared = store.get_series("CH1::FLZCU_1 [secondary]::SharedSig")
+        sec_extra = store.get_series("CH1::FLZCU_1 [secondary]::SigOnlySecondary")
+        assert sec_shared.values[0] == 50.0 and sec_shared.raw_values[0] == "SECONDARY_VAL"
+        assert sec_extra.values[0] == 9.0 and sec_extra.raw_values[0] == "EXTRA_ON"
+        assert store.decoded_frames == 1 and store.unmatched_frames == 0
     finally:
         if store.raw_frame_store is not None:
             store.raw_frame_store.close()
 
 
-def test_different_name_overlapping_id_does_not_merge_signals(tmp_path):
+def test_different_name_overlapping_id_keeps_both_messages_labeled(tmp_path):
     db_a = tmp_path / "msg_a.dbc"
     db_b = tmp_path / "msg_b.dbc"
     db_a.write_text(
@@ -276,5 +311,37 @@ def test_different_name_overlapping_id_does_not_merge_signals(tmp_path):
     multi = MultiDBCDecoder([DBCDecoder(db_a), DBCDecoder(db_b)])
     frame = RawFrame(0.5, 1, 0x200, False, False, 8, bytes([3, 4, 0, 0, 0, 0, 0, 0]), "Rx")
     samples = multi.decode_frame(frame)
-    assert [s.signal_name for s in samples] == ["SigAlpha"]
-    assert samples[0].message_name == "Msg_Alpha"
+    assert [(s.message_name, s.signal_name, s.numeric_value) for s in samples] == [
+        ("Msg_Alpha [msg_a]", "SigAlpha", 3.0),
+        ("Msg_Beta [msg_b]", "SigBeta", 4.0),
+    ]
+
+
+def test_decode_fallback_in_place_works_with_bus_decoder_map(tmp_path):
+    from core.raw_frame_store import RawFrameStore
+    from core.signal_store import SignalStore
+
+    db_a, db_b = _make_pair(tmp_path)
+    cfg = ChannelConfig(name="Fallback", channels={(BusType.CAN, 1): [str(db_a), str(db_b)]})
+    cfg.build_all_decoders()
+
+    rfs = RawFrameStore()
+    try:
+        rfs.append(1.0, 1, 0x100, 8, "Rx", False, False, bytes([1, 0, 0, 0, 0, 0, 0, 0]), "", False)
+        rfs.append(1.1, 1, 0x300, 8, "Rx", False, False, bytes([4, 0, 0, 0, 0, 0, 0, 0]), "", False)
+        rfs.append(1.2, 1, 0x200, 8, "Rx", False, False, bytes([5, 0, 0, 0, 0, 0, 0, 0]), "", False)
+        rfs.append(1.3, 1, 0x400, 8, "Rx", False, False, bytes([2, 0, 0, 0, 0, 0, 0, 0]), "", False)
+        rfs.seal()
+
+        store = SignalStore()
+        worker = LoadWorker("unused.blf", cfg)
+        worker._decode_fallback_in_place(rfs, store, cfg.bus_decoder_map())
+
+        assert store.decoded_frames == 4
+        assert store.unmatched_frames == 0
+        assert store.get_series("CH1::Shared_Msg [alpha]::SharedSig").values[0] == 5.0
+        assert store.get_series("CH1::Shared_Msg [beta]::SharedSig").values[0] == 50.0
+        assert store.get_series("CH1::Same_Msg::SameSig").values[0] == 2.0
+    finally:
+        rfs.close()
+
