@@ -28,6 +28,7 @@ effect until the next measurement is opened.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from core.bus_types import BusChannel, BusType, channel_label
@@ -50,22 +51,54 @@ def _short_dbc_label(path: Path) -> str:
                    .replace("  ", " ").strip())
 
 
-def _pool_ids(dbc_dir: Path, glob_pattern: str) -> list[tuple[Path, frozenset[int]]]:
-    """Parse the pool once; unreadable files are skipped, not fatal."""
-    from gui.dbc_manager import _load_database_match_data
+@lru_cache(maxsize=32)
+def _load_pool_entry(
+    resolved_path: str,
+    mtime_ns: int,
+    file_size: int,
+) -> tuple[frozenset[int], dict[int, tuple[str, frozenset[str]]]]:
+    """Parse IDs and per-message signal signatures once per unchanged pool file."""
+    del mtime_ns, file_size
+    from core.readers.db_format import database_message_metadata
+    lengths, signatures = database_message_metadata(resolved_path)
+    return frozenset(lengths), signatures
 
-    pool: list[tuple[Path, frozenset[int]]] = []
+
+def _pool_ids(
+    dbc_dir: Path, glob_pattern: str
+) -> list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]]:
+    """Parse the pool once; unreadable files are skipped, not fatal."""
+    pool: list[tuple[Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]] = []
     for path in sorted(dbc_dir.glob(glob_pattern)):
         try:
             resolved = path.resolve()
             stat = resolved.stat()
-            ids, _pgn_by_id, _lengths = _load_database_match_data(
-                str(resolved), stat.st_mtime_ns, stat.st_size)
+            ids, signatures = _load_pool_entry(
+                str(resolved), stat.st_mtime_ns, stat.st_size
+            )
             if ids:
-                pool.append((resolved, ids))
+                pool.append((resolved, ids, signatures))
         except Exception:
             continue
     return pool
+
+
+def _contributes_new_content(
+    matched: frozenset[int],
+    signatures: dict[int, tuple[str, frozenset[str]]],
+    covered_ids: set[int],
+    covered_sigs: dict[int, tuple[str, set[str]]],
+) -> bool:
+    if matched - covered_ids:
+        return True
+    for fid in matched:
+        existing = covered_sigs.get(fid)
+        candidate = signatures.get(fid)
+        if existing is None or candidate is None:
+            continue
+        if candidate[0] == existing[0] and (candidate[1] - existing[1]):
+            return True
+    return False
 
 
 def auto_map_channel_config(
@@ -79,8 +112,8 @@ def auto_map_channel_config(
     """Assign each CAN channel all pool databases meeting *min_ids* in hit order.
 
     Databases are ranked by ``(-hits, -len(db_ids), str(path))`` and databases
-    that contribute no new frame IDs beyond higher-ranked selections on the
-    same channel are skipped.
+    that contribute neither new frame IDs nor extra signals on same-named
+    overlapping messages beyond higher-ranked selections are skipped.
 
     Returns ``(config, report_lines)`` — or ``None`` when nothing could be
     assigned (empty/missing pool, no channel reached ``min_ids``).
@@ -100,12 +133,14 @@ def auto_map_channel_config(
         ids = ids_per_channel.get(channel) or set()
         if not ids:
             continue
-        candidates: list[tuple[int, int, Path, frozenset[int]]] = []
-        for path, db_ids in pool:
+        candidates: list[
+            tuple[int, int, Path, frozenset[int], dict[int, tuple[str, frozenset[str]]]]
+        ] = []
+        for path, db_ids, signatures in pool:
             matched = frozenset(ids & db_ids)
             hits = len(matched)
             if hits >= min_ids:
-                candidates.append((hits, len(db_ids), path, matched))
+                candidates.append((hits, len(db_ids), path, matched, signatures))
         if not candidates:
             continue
         # More matching IDs wins; ties prefer the larger database, then
@@ -113,14 +148,24 @@ def auto_map_channel_config(
         candidates.sort(key=lambda item: (-item[0], -item[1], str(item[2])))
 
         selected: list[tuple[int, int, Path]] = []
-        covered: set[int] = set()
-        for hits, db_size, path, matched in candidates:
+        covered_ids: set[int] = set()
+        covered_sigs: dict[int, tuple[str, set[str]]] = {}
+        for hits, db_size, path, matched, signatures in candidates:
             if max_dbs_per_channel is not None and len(selected) >= max_dbs_per_channel:
                 break
-            if not (matched - covered):
+            if not _contributes_new_content(matched, signatures, covered_ids, covered_sigs):
                 continue
             selected.append((hits, db_size, path))
-            covered.update(matched)
+            covered_ids.update(matched)
+            for fid in matched:
+                sig_entry = signatures.get(fid)
+                if sig_entry is None:
+                    continue
+                msg_name, sig_names = sig_entry
+                if fid not in covered_sigs:
+                    covered_sigs[fid] = (msg_name, set(sig_names))
+                elif covered_sigs[fid][0] == msg_name:
+                    covered_sigs[fid][1].update(sig_names)
         if not selected:
             continue
 
@@ -129,7 +174,7 @@ def auto_map_channel_config(
             f"{_short_dbc_label(path)}({hits})" for hits, _size, path in selected
         )
         report.append(
-            f"{channel_label(channel)} → {parts} ({len(covered)}/{len(ids)} ids)"
+            f"{channel_label(channel)} → {parts} ({len(covered_ids)}/{len(ids)} ids)"
         )
 
     if not mapping:

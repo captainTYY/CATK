@@ -137,3 +137,33 @@ def test_multi_dbc_channel_mounts_all_contributing_dbs_and_skips_shadowed(tmp_pa
     )
     assert capped is not None
     assert capped[0].channels[(BusType.CAN, 1)] == [str(alpha)]
+
+
+def test_auto_map_keeps_same_id_database_when_it_adds_extra_signals(tmp_path):
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    gl = (pool / "DB GL.dbc").resolve()
+    re_db = (pool / "DB RE.dbc").resolve()
+    gl.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 848 FLZCU_1: 8 ECU\n SG_ Sig1 : 0|8@1+ (1,0) [0|255] "" ECU\n'
+        'BO_ 1180 ACU_1: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|255] "" ECU\n'
+        'BO_ 256 ExtraGL: 8 ECU\n SG_ SigG : 0|8@1+ (1,0) [0|255] "" ECU\n',
+        encoding="cp1252",
+    )
+    re_db.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 848 FLZCU_1: 8 ECU\n'
+        ' SG_ Sig1 : 0|8@1+ (1,0) [0|255] "" ECU\n'
+        ' SG_ SigExtraRE : 8|8@1+ (1,0) [0|255] "" ECU\n'
+        'BO_ 1180 ACU_1: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|255] "" ECU\n',
+        encoding="cp1252",
+    )
+
+    ids = {(BusType.CAN, 2): {0x350, 0x49C, 0x100}}
+    result = auto_map_channel_config(
+        [(BusType.CAN, 2)], ids, dbc_dir=pool, glob_pattern="*.dbc", min_ids=2
+    )
+    assert result is not None
+    config, _report = result
+    assert config.channels[(BusType.CAN, 2)] == [str(gl), str(re_db)]

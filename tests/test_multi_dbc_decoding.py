@@ -195,3 +195,86 @@ def test_inspector_and_measurement_info_show_multi_dbc_channels(tmp_path):
     )
     rows = channel_rows(fake_store, cfg)
     assert rows == [("CAN 1", "12", "alpha.dbc + beta.dbc")]
+
+
+def test_same_name_overlapping_id_merges_extra_signals_in_decoder_and_load_worker(tmp_path):
+    db_primary = tmp_path / "primary.dbc"
+    db_secondary = tmp_path / "secondary.dbc"
+    db_primary.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 848 FLZCU_1: 8 ECU\n'
+        ' SG_ SharedSig : 0|8@1+ (1,0) [0|255] "" ECU\n'
+        ' SG_ SigOnlyPrimary : 8|8@1+ (1,0) [0|255] "" ECU\n'
+        'VAL_ 848 SharedSig 5 "PRIMARY_VAL" ;\n',
+        encoding="cp1252",
+    )
+    db_secondary.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 848 FLZCU_1: 8 ECU\n'
+        ' SG_ SharedSig : 0|8@1+ (10,0) [0|2550] "" ECU\n'
+        ' SG_ SigOnlySecondary : 16|8@1+ (1,0) [0|255] "" ECU\n'
+        'VAL_ 848 SharedSig 5 "SECONDARY_VAL" ;\n'
+        'VAL_ 848 SigOnlySecondary 9 "EXTRA_ON" ;\n',
+        encoding="cp1252",
+    )
+
+    multi = MultiDBCDecoder([DBCDecoder(db_primary), DBCDecoder(db_secondary)])
+    frame = RawFrame(0.5, 1, 0x350, False, False, 8, bytes([5, 7, 9, 0, 0, 0, 0, 0]), "Rx")
+    samples = multi.decode_frame(frame)
+    by_name = {s.signal_name: s for s in samples}
+    assert set(by_name) == {"SharedSig", "SigOnlyPrimary", "SigOnlySecondary"}
+    assert by_name["SharedSig"].numeric_value == 5.0
+    assert by_name["SharedSig"].value == "PRIMARY_VAL"
+    assert by_name["SigOnlyPrimary"].numeric_value == 7.0
+    assert by_name["SigOnlySecondary"].numeric_value == 9.0
+    assert by_name["SigOnlySecondary"].value == "EXTRA_ON"
+
+    blf_path = tmp_path / "flzcu.blf"
+    with can.BLFWriter(str(blf_path)) as writer:
+        writer.on_message_received(
+            can.Message(
+                arbitration_id=0x350,
+                is_extended_id=False,
+                data=[5, 7, 9, 0, 0, 0, 0, 0],
+                timestamp=1.0,
+                channel=0,
+            )
+        )
+
+    cfg = ChannelConfig(
+        name="MergedSignals",
+        channels={(BusType.CAN, 1): [str(db_primary), str(db_secondary)]},
+    )
+    store = _run_load(blf_path, cfg)
+    try:
+        assert store.get_series("CH1::FLZCU_1::SharedSig").values[0] == 5.0
+        assert store.get_series("CH1::FLZCU_1::SigOnlyPrimary").values[0] == 7.0
+        sec_series = store.get_series("CH1::FLZCU_1::SigOnlySecondary")
+        assert sec_series.values[0] == 9.0
+        assert sec_series.raw_values[0] == "EXTRA_ON"
+    finally:
+        if store.raw_frame_store is not None:
+            store.raw_frame_store.close()
+
+
+def test_different_name_overlapping_id_does_not_merge_signals(tmp_path):
+    db_a = tmp_path / "msg_a.dbc"
+    db_b = tmp_path / "msg_b.dbc"
+    db_a.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 512 Msg_Alpha: 8 ECU\n'
+        ' SG_ SigAlpha : 0|8@1+ (1,0) [0|255] "" ECU\n',
+        encoding="cp1252",
+    )
+    db_b.write_text(
+        'VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
+        'BO_ 512 Msg_Beta: 8 ECU\n'
+        ' SG_ SigBeta : 8|8@1+ (1,0) [0|255] "" ECU\n',
+        encoding="cp1252",
+    )
+
+    multi = MultiDBCDecoder([DBCDecoder(db_a), DBCDecoder(db_b)])
+    frame = RawFrame(0.5, 1, 0x200, False, False, 8, bytes([3, 4, 0, 0, 0, 0, 0, 0]), "Rx")
+    samples = multi.decode_frame(frame)
+    assert [s.signal_name for s in samples] == ["SigAlpha"]
+    assert samples[0].message_name == "Msg_Alpha"

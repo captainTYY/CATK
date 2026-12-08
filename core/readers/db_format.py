@@ -192,21 +192,40 @@ def database_message_lengths(db_path: str) -> dict[int, int]:
     routinely use the same low frame IDs, so an ID-only comparison cannot tell
     them apart, while their frame lengths usually can.
     """
+    return database_message_metadata(db_path)[0]
+
+
+def database_message_metadata(
+    db_path: str,
+) -> tuple[dict[int, int], dict[int, tuple[str, frozenset[str]]]]:
+    """Return ``({frame_id: length}, {frame_id: (message_name, frozenset(signal_names))})``."""
     if Path(db_path).suffix.lower() == '.ldf':
         # canmatrix rather than cantools: an LDF reaches the decoder as
         # converted DBC text, but reading its frames directly avoids paying
         # for the conversion just to list IDs.
-        return {
-            int(frame.arbitration_id.id) & 0x1FFFFFFF: int(frame.size)
-            for frame in _ldf_matrix(db_path).frames
-        }
+        lengths: dict[int, int] = {}
+        signatures: dict[int, tuple[str, frozenset[str]]] = {}
+        for frame in _ldf_matrix(db_path).frames:
+            fid = int(frame.arbitration_id.id) & 0x1FFFFFFF
+            lengths[fid] = int(frame.size)
+            signatures[fid] = (
+                str(frame.name),
+                frozenset(str(sig.name) for sig in getattr(frame, "signals", ())),
+            )
+        return lengths, signatures
 
     from core.dbc_decoder import load_database_file
     db, _load_messages = load_database_file(db_path, strict_first=False)
-    return {
-        int(message.frame_id) & 0x1FFFFFFF: int(message.length)
-        for message in db.messages
-    }
+    lengths = {}
+    signatures = {}
+    for message in db.messages:
+        fid = int(message.frame_id) & 0x1FFFFFFF
+        lengths[fid] = int(message.length)
+        signatures[fid] = (
+            str(message.name),
+            frozenset(sig.name for sig in getattr(message, "signals", ())),
+        )
+    return lengths, signatures
 
 
 def compatibility_warning(db_path: str, bus: BusType) -> str | None:

@@ -336,6 +336,126 @@ def decode_known_branches(
         return None
 
 
+def _decode_message_samples(
+    message: Any,
+    frame: RawFrame,
+    kwargs: dict[str, Any],
+    choices_cache: dict[tuple[str, str], dict],
+) -> tuple[list[DecodedSignalSample], str]:
+    """Decode *frame* using *message*, returning ``(samples, 'success'|'no_signals'|'fail')``."""
+    payload = frame.data
+    expected_len = int(getattr(message, "length", len(payload)) or len(payload))
+    if expected_len > 0 and len(payload) > expected_len:
+        payload = payload[:expected_len]
+
+    try:
+        decoded = message.decode(payload, **kwargs)
+    except TypeError:
+        try:
+            decoded = message.decode(payload, decode_choices=False, scaling=True)
+        except Exception:
+            return [], "fail"
+    except DecodeError:
+        # Most often a multiplexer value the database does not
+        # define: keep the signals outside that branch.
+        try:
+            decoded = decode_known_branches(message, payload, **kwargs)
+        except Exception:
+            decoded = None
+        if decoded is None:
+            return [], "fail"
+    except Exception:
+        return [], "fail"
+
+    if not isinstance(decoded, dict) or not decoded:
+        if not getattr(message, "signals", None):
+            # Message exists in DB but carries no signal definitions
+            # (e.g. raw UDS diagnostic frames). Not a decoder error.
+            return [], "no_signals"
+        return [], "fail"
+
+    msg_name = message.name
+    samples: list[DecodedSignalSample] = []
+
+    for signal in getattr(message, "signals", []):
+        sig_name = signal.name
+        if sig_name not in decoded:
+            continue
+
+        raw = decoded[sig_name]  # always numeric (decode_choices=False)
+
+        try:
+            numeric_value: float | None = float(raw)
+        except (TypeError, ValueError):
+            numeric_value = None
+
+        choices = choices_cache.get((msg_name, sig_name))
+        if choices and numeric_value is not None:
+            label = choices.get(_choice_key(signal, numeric_value))
+            display_value: Any = str(label) if label is not None else raw
+        else:
+            display_value = raw
+
+        samples.append(DecodedSignalSample(
+            timestamp=frame.timestamp,
+            channel=frame.channel,
+            message_id=frame.arbitration_id,
+            message_name=msg_name,
+            signal_name=sig_name,
+            value=display_value,
+            unit=signal.unit or "",
+            is_extended_id=frame.is_extended_id,
+            direction=frame.direction,
+            numeric_value=numeric_value,
+        ))
+
+    if samples:
+        return samples, "success"
+    return [], "fail"
+
+
+def _merge_same_name_messages(primary: Any, others: Iterable[Any]) -> Any | None:
+    """
+    Combine *primary* with extra signals from *others* sharing ``message.name``.
+
+    Higher-priority definitions in *primary* (and earlier *others*) always win
+    for any shared signal name. Multiplexed or container messages are not merged.
+    Returns ``None`` when no extra signals exist or a merged message cannot be built.
+    """
+    if getattr(primary, "is_container", False) or primary.is_multiplexed():
+        return None
+
+    seen_names: set[str] = {sig.name for sig in getattr(primary, "signals", [])}
+    merged_signals = list(getattr(primary, "signals", []))
+    max_length = int(getattr(primary, "length", 0) or 0)
+
+    for msg in others:
+        if getattr(msg, "name", None) != primary.name:
+            continue
+        if getattr(msg, "is_container", False) or msg.is_multiplexed():
+            continue
+        for sig in getattr(msg, "signals", []):
+            if sig.name not in seen_names:
+                seen_names.add(sig.name)
+                merged_signals.append(sig)
+        max_length = max(max_length, int(getattr(msg, "length", 0) or 0))
+
+    if len(merged_signals) == len(getattr(primary, "signals", [])):
+        return None
+
+    try:
+        return cantools.database.can.Message(
+            frame_id=primary.frame_id,
+            name=primary.name,
+            length=max_length,
+            signals=merged_signals,
+            is_extended_frame=bool(getattr(primary, "is_extended_frame", False)),
+            strict=False,
+        )
+    except Exception:
+        return None
+
+
 class DBCDecoder:
     def __init__(self, dbc_path: str | Path) -> None:
         self.dbc_path = Path(dbc_path)
@@ -508,82 +628,16 @@ class DBCDecoder:
         kwargs = self._get_decode_kwargs()
 
         for message in self._get_candidates(frame):
-            payload = frame.data
-            expected_len = int(getattr(message, "length", len(payload)) or len(payload))
-            if expected_len > 0 and len(payload) > expected_len:
-                payload = payload[:expected_len]
-
-            try:
-                decoded = message.decode(payload, **kwargs)
-            except TypeError:
-                try:
-                    decoded = message.decode(payload, decode_choices=False, scaling=True)
-                except Exception:
-                    self.stats["decode_fail"] += 1
-                    continue
-            except DecodeError:
-                # Most often a multiplexer value the database does not
-                # define: keep the signals outside that branch.
-                try:
-                    decoded = decode_known_branches(message, payload, **kwargs)
-                except Exception:
-                    decoded = None
-                if decoded is None:
-                    self.stats["decode_fail"] += 1
-                    continue
-            except Exception:
-                self.stats["decode_fail"] += 1
-                continue
-
-            if not isinstance(decoded, dict) or not decoded:
-                if not message.signals:
-                    # Message exists in DB but carries no signal definitions
-                    # (e.g. raw UDS diagnostic frames). Not a decoder error.
-                    self.stats["decoded_no_signals"] += 1
-                else:
-                    self.stats["decode_fail"] += 1
-                continue
-
-            msg_name = message.name
-            samples: list[DecodedSignalSample] = []
-
-            for signal in getattr(message, "signals", []):
-                sig_name = signal.name
-                if sig_name not in decoded:
-                    continue
-
-                raw = decoded[sig_name]  # always numeric (decode_choices=False)
-
-                try:
-                    numeric_value: float | None = float(raw)
-                except (TypeError, ValueError):
-                    numeric_value = None
-
-                # Use pre-cached choices dict (avoids getattr per sample per frame)
-                choices = self._choices_cache.get((msg_name, sig_name))
-                if choices and numeric_value is not None:
-                    label = choices.get(_choice_key(signal, numeric_value))
-                    display_value: Any = str(label) if label is not None else raw
-                else:
-                    display_value = raw
-
-                samples.append(DecodedSignalSample(
-                    timestamp=frame.timestamp,
-                    channel=frame.channel,
-                    message_id=frame.arbitration_id,
-                    message_name=msg_name,
-                    signal_name=sig_name,
-                    value=display_value,
-                    unit=signal.unit or "",
-                    is_extended_id=frame.is_extended_id,
-                    direction=frame.direction,
-                    numeric_value=numeric_value,
-                ))
-
-            if samples:
+            samples, status = _decode_message_samples(
+                message, frame, kwargs, self._choices_cache
+            )
+            if status == "success":
                 self.stats["decode_success"] += 1
                 return samples
-            self.stats["decode_fail"] += 1
+            if status == "no_signals":
+                self.stats["decoded_no_signals"] += 1
+            else:
+                self.stats["decode_fail"] += 1
 
         return []
 
@@ -613,7 +667,8 @@ class DBCDecoder:
 class MultiDBCDecoder:
     """
     Composite decoder routing each frame ID to the highest-priority DBCDecoder
-    that defines it.
+    that defines it, while merging extra signals from same-named lower-priority
+    messages on the same frame ID.
 
     Sub-decoders are checked in sequence order; the first decoder whose
     ``candidates_for`` returns a non-empty list owns that ``(arb_id, is_extended)``.
@@ -624,7 +679,7 @@ class MultiDBCDecoder:
         if not self.decoders:
             raise ValueError("MultiDBCDecoder requires at least one DBCDecoder")
         self.dbc_path: Path = self.decoders[0].dbc_path
-        self._route_cache: dict[tuple[int, bool], tuple[DBCDecoder | None, list[Any]]] = {}
+        self._route_cache: dict[tuple[int, bool], tuple[DBCDecoder | None, list[Any], bool]] = {}
         self._choices_cache: dict[tuple[str, str], dict] = {}
         for sub in reversed(self.decoders):
             self._choices_cache.update(sub._choices_cache)
@@ -639,18 +694,33 @@ class MultiDBCDecoder:
 
     def _resolve(
         self, arb_id: int, is_extended: bool
-    ) -> tuple[DBCDecoder | None, list[Any]]:
+    ) -> tuple[DBCDecoder | None, list[Any], bool]:
         cache_key = (int(arb_id), bool(is_extended))
         cached = self._route_cache.get(cache_key)
         if cached is not None:
             return cached
+
+        matches: list[tuple[DBCDecoder, list[Any]]] = []
         for sub in self.decoders:
             candidates = sub.candidates_for(arb_id, is_extended)
             if candidates:
-                resolved = (sub, candidates)
-                self._route_cache[cache_key] = resolved
-                return resolved
-        resolved = (None, [])
+                matches.append((sub, candidates))
+
+        if not matches:
+            resolved: tuple[DBCDecoder | None, list[Any], bool] = (None, [], False)
+        elif len(matches) == 1:
+            resolved = (matches[0][0], matches[0][1], False)
+        else:
+            primary_sub, primary_cands = matches[0]
+            merged = _merge_same_name_messages(
+                primary_cands[0],
+                (cands[0] for _sub, cands in matches[1:]),
+            )
+            if merged is not None:
+                resolved = (primary_sub, [merged, *primary_cands[1:]], True)
+            else:
+                resolved = (primary_sub, primary_cands, False)
+
         self._route_cache[cache_key] = resolved
         return resolved
 
@@ -664,13 +734,30 @@ class MultiDBCDecoder:
         return self.decoders[0]._get_decode_kwargs()
 
     def decode_frame(self, frame: RawFrame) -> list[DecodedSignalSample]:
-        sub = self.decoder_for_id(frame.arbitration_id, bool(frame.is_extended_id))
+        sub, candidates, is_merged = self._resolve(
+            frame.arbitration_id, bool(frame.is_extended_id)
+        )
         if sub is None:
             return []
-        samples = sub.decode_frame(frame)
-        if samples:
+        if not is_merged:
+            samples = sub.decode_frame(frame)
+            if samples:
+                self.stats["decode_success"] += 1
+            else:
+                self.stats["decode_fail"] += 1
+            return samples
+
+        samples, status = _decode_message_samples(
+            candidates[0], frame, self._get_decode_kwargs(), self._choices_cache
+        )
+        if status == "success":
+            sub.stats["decode_success"] += 1
             self.stats["decode_success"] += 1
+        elif status == "no_signals":
+            sub.stats["decoded_no_signals"] += 1
+            self.stats["decoded_no_signals"] += 1
         else:
+            sub.stats["decode_fail"] += 1
             self.stats["decode_fail"] += 1
         return samples
 
