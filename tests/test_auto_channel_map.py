@@ -194,3 +194,100 @@ def test_auto_map_keeps_same_id_database_when_signal_scale_differs(tmp_path):
     )
     assert result is not None
     assert result[0].channels[(BusType.CAN, 2)] == [str(gl), str(re_db)]
+
+
+def test_resolve_project_pool_by_project_and_path(tmp_path):
+    from gui.auto_channel_map import (
+        DEFAULT_DBC_DIR,
+        E702_GLOB,
+        KP31_GLOB,
+        resolve_project_pool,
+    )
+
+    assert resolve_project_pool({"name": "KP31"}, None) == (DEFAULT_DBC_DIR, KP31_GLOB)
+    assert resolve_project_pool({}, r"D:\KP31\Log\07_空调不响应\logger1.blf") == (
+        DEFAULT_DBC_DIR,
+        KP31_GLOB,
+    )
+    assert resolve_project_pool({}, r"D:\KP31\Log\汽油\test.blf") is None
+    assert resolve_project_pool({"name": "KP31 汽油"}, None) is None
+
+    assert resolve_project_pool({"name": "E702"}, None) == (DEFAULT_DBC_DIR, E702_GLOB)
+    assert resolve_project_pool({"name": "HQ702"}, None) == (DEFAULT_DBC_DIR, E702_GLOB)
+    assert resolve_project_pool({}, r"D:\P601\E702_HuanmoTest\foo.blf") == (
+        DEFAULT_DBC_DIR,
+        E702_GLOB,
+    )
+
+    assert resolve_project_pool({"name": "P717"}, r"D:\P717\log.blf") is None
+    assert resolve_project_pool({}, r"D:\Logs\unknown.blf") is None
+
+    custom_dir = tmp_path / "custom_db"
+    assert resolve_project_pool(
+        {"name": "P717", "auto_channel_map": {"dbc_dir": str(custom_dir), "glob": "P717*.dbc"}},
+        None,
+    ) == (custom_dir, "P717*.dbc")
+    assert resolve_project_pool(
+        {"name": "KP31", "auto_channel_map": {"enabled": False}},
+        None,
+    ) is None
+
+
+def test_pool_ids_skips_archive_directory(tmp_path):
+    from gui.auto_channel_map import E702_GLOB, _pool_ids
+
+    pool = tmp_path / "db"
+    (pool / "E702-26").mkdir(parents=True)
+    (pool / "_archive" / "E702-old").mkdir(parents=True)
+    active = (pool / "E702-26" / "FAW_E702_Active.dbc").resolve()
+    archived = (pool / "_archive" / "E702-old" / "FAW_E702_Old.dbc").resolve()
+    _write_dbc(active, [0x100, 0x101, 0x102])
+    _write_dbc(archived, [0x200, 0x201, 0x202])
+
+    entries = _pool_ids(pool, E702_GLOB)
+    assert [path for path, _ids, _sigs in entries] == [active]
+
+
+def test_main_window_coexistence_guard_protects_manual_pool_config(qapp, monkeypatch, tmp_path):
+    from core.channel_config import ChannelConfig
+    from gui.auto_channel_map import AUTO_CONFIG_NAME
+    from gui.main_window import MainWindow
+
+    pool = tmp_path / "databases"
+    pool.mkdir()
+    e702_dbc = (pool / "E702_TestLog_203sig.dbc").resolve()
+    other_e702 = (pool / "E702_Other.dbc").resolve()
+    _write_dbc(e702_dbc, [0x100, 0x101, 0x102])
+    _write_dbc(other_e702, [0x200, 0x201, 0x202])
+
+    monkeypatch.setenv("CATK_DATA_DIR", str(tmp_path / "appdata"))
+    monkeypatch.setattr("gui.auto_channel_map.DEFAULT_DBC_DIR", pool)
+    window = MainWindow("AutoMap guard test", "test")
+    try:
+        window.measurement_path = str(tmp_path / "E702_run.blf")
+        window.project = {"name": "E702"}
+        window._prescan_cache = (
+            window.measurement_path,
+            [(BusType.CAN, 1)],
+            {(BusType.CAN, 1): {0x200, 0x201, 0x202}},
+            {},
+        )
+        # Explicit config whose DBC lives inside databases/ must NOT be overwritten
+        explicit = ChannelConfig(
+            name="E702 telemetry 203 signals",
+            channels={(BusType.CAN, 1): str(e702_dbc)},
+        )
+        window.channel_config = explicit
+        assert window._apply_auto_channel_map() is False
+        assert window.channel_config is explicit
+
+        # Previous auto-generated config SHOULD re-map on a new measurement
+        window.channel_config = ChannelConfig(
+            name=AUTO_CONFIG_NAME,
+            channels={(BusType.CAN, 1): str(e702_dbc)},
+        )
+        assert window._apply_auto_channel_map() is True
+        assert window.channel_config.channels == {(BusType.CAN, 1): [str(other_e702)]}
+    finally:
+        window.close()
+

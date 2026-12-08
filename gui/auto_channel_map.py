@@ -37,12 +37,58 @@ from core.channel_config import ChannelConfig
 #: Local database pool. Project databases live outside the repository
 #: (AGENTS.md); this directory is the tool's own stable copy.
 DEFAULT_DBC_DIR = Path(r"D:\Tools\Osvanta\databases")
-DEFAULT_GLOB = "KP31项目 FRZCU 柴油*.dbc"
+KP31_GLOB = "KP31项目 FRZCU 柴油*.dbc"
+E702_GLOB = "**/*E702*.dbc"
+DEFAULT_GLOB = KP31_GLOB
 DEFAULT_MIN_IDS = 3
+AUTO_CONFIG_NAME = "Auto channel map"
 
 SETTING_ENABLED = "auto_channel_map"
 SETTING_DBC_DIR = "auto_channel_map_dbc_dir"
 SETTING_GLOB = "auto_channel_map_glob"
+
+
+def resolve_project_pool(
+    project: dict | None,
+    measurement_path: str | None,
+    default_dir: Path | None = None,
+) -> tuple[Path, str] | None:
+    """Return ``(dbc_dir, glob_pattern)`` for the active project, or ``None``.
+
+    Explicit ``project["auto_channel_map"]`` settings take precedence; otherwise
+    ``KP31`` (diesel) and ``E702``/``HQ702`` resolve to their matching pools
+    inside ``default_dir``, and unknown vehicles return ``None``.
+    """
+    base_dir = DEFAULT_DBC_DIR if default_dir is None else default_dir
+    proj = project or {}
+    acm = proj.get("auto_channel_map")
+    if acm is False:
+        return None
+    if isinstance(acm, dict):
+        if acm.get("enabled") is False:
+            return None
+        if acm.get("dbc_dir") or acm.get("glob"):
+            return (
+                Path(acm.get("dbc_dir") or base_dir),
+                str(acm.get("glob") or "*.dbc"),
+            )
+
+    raw_name = str(proj.get("name") or "")
+    proj_name = raw_name.upper()
+    mpath = str(measurement_path or "")
+    mpath_upper = mpath.upper()
+
+    if "KP31" in proj_name or (not proj_name and "KP31" in mpath_upper):
+        if "汽油" in mpath or "汽油" in raw_name:
+            return None
+        return base_dir, KP31_GLOB
+
+    if any(tag in proj_name for tag in ("E702", "HQ702")) or (
+        not proj_name and any(tag in mpath_upper for tag in ("E702", "HQ702"))
+    ):
+        return base_dir, E702_GLOB
+
+    return None
 
 
 def _short_dbc_label(path: Path) -> str:
@@ -72,6 +118,8 @@ def _pool_ids(
     for path in sorted(dbc_dir.glob(glob_pattern)):
         try:
             resolved = path.resolve()
+            if any(part.lower() == "_archive" for part in resolved.parts):
+                continue
             stat = resolved.stat()
             ids, signatures = _load_pool_entry(
                 str(resolved), stat.st_mtime_ns, stat.st_size
@@ -180,5 +228,5 @@ def auto_map_channel_config(
 
     if not mapping:
         return None
-    config = ChannelConfig(name="Auto channel map", channels=mapping)
+    config = ChannelConfig(name=AUTO_CONFIG_NAME, channels=mapping)
     return config, report

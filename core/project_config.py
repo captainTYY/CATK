@@ -27,6 +27,9 @@ def normalise_project(value=None, folder=None):
         value['analysis_templates'] = normalise_library(value['analysis_templates'])
     if value.get('log_root') and folder:
         value['log_root'] = _path(value['log_root'], folder, False)
+    acm = value.get('auto_channel_map')
+    if isinstance(acm, dict) and acm.get('dbc_dir') and folder:
+        acm['dbc_dir'] = _path(acm['dbc_dir'], folder, False)
     cloud = value.get('cloud_import', {})
     if not isinstance(cloud, dict) or not isinstance(cloud.get('matrices', []), list):
         raise ValueError('Cloud import matrices must be a list')
@@ -73,6 +76,9 @@ def save_project(path, project, channel_config, playback):
     project = normalise_project(project)
     if project.get('log_root'):
         project['log_root'] = _path(project['log_root'], path.parent, True)
+    acm = project.get('auto_channel_map')
+    if isinstance(acm, dict) and acm.get('dbc_dir'):
+        acm['dbc_dir'] = _path(acm['dbc_dir'], path.parent, True)
     cloud = project.get('cloud_import', {})
     from core.cloud_blf import sha256
     for spec in cloud.get('matrices', []):

@@ -1659,33 +1659,37 @@ class MainWindow(QMainWindow):
         ``auto_channel_map`` = false in the user settings file.
         """
         from gui.auto_channel_map import (
+            AUTO_CONFIG_NAME,
             DEFAULT_DBC_DIR,
             DEFAULT_GLOB,
             SETTING_DBC_DIR,
             SETTING_ENABLED,
             SETTING_GLOB,
             auto_map_channel_config,
+            resolve_project_pool,
         )
         if not read_setting(self._user_settings_path, SETTING_ENABLED, True):
             return False
-        dbc_dir = Path(read_setting(
-            self._user_settings_path, SETTING_DBC_DIR, str(DEFAULT_DBC_DIR)))
         # Coexistence guard: a manually configured project (e.g. the E702
-        # telemetry entry with its own TestLog database) must keep its
+        # telemetry entry or a user-loaded .osvanta_ch) must keep its
         # configuration. Auto-mapping only takes over when nothing is
         # configured yet, or when the current configuration was itself
-        # auto-generated from this pool.
+        # auto-generated.
         current = self.channel_config
-        if not current.is_empty():
-            try:
-                pool_root = dbc_dir.resolve()
-                paths = current.all_dbc_paths()
-                from_pool = paths and all(
-                    Path(p).resolve().is_relative_to(pool_root) for p in paths)
-            except OSError:
-                from_pool = False
-            if not from_pool:
+        if not current.is_empty() and current.name != AUTO_CONFIG_NAME:
+            return False
+
+        custom_dir = read_setting(self._user_settings_path, SETTING_DBC_DIR, None)
+        custom_glob = read_setting(self._user_settings_path, SETTING_GLOB, None)
+        if custom_dir is not None or custom_glob is not None:
+            dbc_dir = Path(custom_dir) if custom_dir else DEFAULT_DBC_DIR
+            glob_pattern = str(custom_glob) if custom_glob else DEFAULT_GLOB
+        else:
+            resolved = resolve_project_pool(self.project, self.measurement_path)
+            if resolved is None:
                 return False
+            dbc_dir, glob_pattern = resolved
+
         cache = self._prescan_cache
         if cache is None or cache[0] != self.measurement_path:
             # Called before a pre-scan ran (config restore): scan now.
@@ -1704,7 +1708,7 @@ class MainWindow(QMainWindow):
         result = auto_map_channel_config(
             cache[1], cache[2],
             dbc_dir=dbc_dir,
-            glob_pattern=read_setting(self._user_settings_path, SETTING_GLOB, DEFAULT_GLOB),
+            glob_pattern=glob_pattern,
         )
         if result is None:
             return False
