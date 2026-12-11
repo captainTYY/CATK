@@ -253,21 +253,34 @@ class _Payload:
             self._short_map, dtype='<u8', count=self.count
         )[indices]
         out = np.zeros((len(short), _DATA_BYTES), dtype=np.uint8)
-        out[:, :_SHORT_BYTES] = short.view(np.uint8).reshape(-1, _SHORT_BYTES)
+        out_u64 = out.view('<u8')
+        out_u64[:, 0] = short
         long = (np.asarray(flags) & np.uint8(FLAG_LONG)) != 0
         if long.any():
             slots = short[long]
-            offsets = (slots >> np.uint64(8)).astype(np.int64)
-            lengths = (slots & np.uint64(0xFF)).astype(np.int64)
-            # Every kept byte's position in the overflow file, in row order.
-            starts = np.cumsum(lengths) - lengths
-            positions = (
-                np.repeat(offsets - starts, lengths) + np.arange(int(lengths.sum()))
+            word_offsets = (slots >> np.uint64(11)).astype(np.int64)
+            nwords = ((slots & np.uint64(0xFF)) >> np.uint64(3)).astype(np.int64)
+            data_u64 = np.frombuffer(
+                self._long_map, dtype='<u8', count=self.long_bytes // 8
             )
-            data = np.frombuffer(self._long_map, dtype=np.uint8, count=self.long_bytes)
-            overflow = np.zeros((len(slots), _DATA_BYTES), dtype=np.uint8)
-            overflow[np.arange(_DATA_BYTES) < lengths[:, None]] = data[positions]
-            out[long] = overflow
+            first_w = int(nwords[0])
+            if (nwords == first_w).all():
+                gathered = data_u64[
+                    word_offsets[:, None] + np.arange(first_w, dtype=np.int64)
+                ]
+                if long.all():
+                    out_u64[:, :first_w] = gathered
+                else:
+                    out_u64[long, :first_w] = gathered
+            else:
+                starts = np.cumsum(nwords) - nwords
+                positions = (
+                    np.repeat(word_offsets - starts, nwords)
+                    + np.arange(int(nwords.sum()), dtype=np.int64)
+                )
+                overflow = np.zeros((len(slots), _WORDS), dtype='<u8')
+                overflow[np.arange(_WORDS) < nwords[:, None]] = data_u64[positions]
+                out_u64[long] = overflow
         return out
 
     def close(self) -> None:

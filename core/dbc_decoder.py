@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, Iterable, Sequence
 import inspect
@@ -136,16 +137,18 @@ def _prepare_mixed_linear_text_arxml(
     return ET.tostring(root, encoding="unicode"), patched_methods
 
 
-def load_database_file(
-    path: str | Path,
-    *,
-    strict_first: bool = True,
-) -> tuple[Any, list[str]]:
-    """Load a CAN database, including a narrow in-memory ARXML fallback."""
-    resolved_path = Path(path)
-    if not resolved_path.exists():
-        raise DBCLoadError(f"Database file not found: {resolved_path}")
-
+@lru_cache(maxsize=32)
+def _load_database_file_cached(
+    resolved_str: str,
+    mtime_ns: int,
+    file_size: int,
+    strict_first: bool,
+    load_file_id: int,
+    load_string_id: int,
+) -> tuple[Any, tuple[str, ...]]:
+    """Parse a database file and cache the result per unchanged file & loader."""
+    del mtime_ns, file_size, load_file_id, load_string_id
+    resolved_path = Path(resolved_str)
     if resolved_path.suffix.lower() == ".ldf":
         # cantools cannot read an LDF, so the file is converted to DBC text
         # first. A LIN signal is laid out inside its frame exactly as a CAN
@@ -167,7 +170,7 @@ def load_database_file(
                 f"Failed to load LDF file '{resolved_path}': the converted "
                 f"database would not parse: {exc}"
             ) from exc
-        return db, ["LDF converted to DBC via canmatrix/ldfparser."]
+        return db, ("LDF converted to DBC via canmatrix/ldfparser.",)
 
     load_messages: list[str] = []
     with resolved_path.open('rb') as stream:
@@ -176,7 +179,7 @@ def load_database_file(
         try:
             db = cantools.database.load_file(str(resolved_path), strict=True, **load_options)
             load_messages.append("Database loaded in strict mode.")
-            return db, load_messages
+            return db, tuple(load_messages)
         except Exception as strict_exc:
             load_messages.append(
                 "WARNING: Strict database validation failed. "
@@ -187,7 +190,7 @@ def load_database_file(
     try:
         db = cantools.database.load_file(str(resolved_path), strict=False, **load_options)
         load_messages.append("Database loaded in compatibility mode.")
-        return db, load_messages
+        return db, tuple(load_messages)
     except Exception as compatibility_exc:
         eligible_error = (
             resolved_path.suffix.lower() == ".arxml"
@@ -238,7 +241,30 @@ def load_database_file(
         load_messages.append(f"Adjusted COMPU-METHOD(s): {method_list}")
         load_messages.append("The original ARXML file was not modified.")
         load_messages.append("Database loaded in ARXML compatibility mode.")
-        return db, load_messages
+        return db, tuple(load_messages)
+
+
+def load_database_file(
+    path: str | Path,
+    *,
+    strict_first: bool = True,
+) -> tuple[Any, list[str]]:
+    """Load a CAN database, including a narrow in-memory ARXML fallback."""
+    resolved_path = Path(path)
+    if not resolved_path.exists():
+        raise DBCLoadError(f"Database file not found: {resolved_path}")
+
+    resolved = resolved_path.resolve()
+    stat = resolved.stat()
+    db, messages = _load_database_file_cached(
+        str(resolved),
+        stat.st_mtime_ns,
+        stat.st_size,
+        bool(strict_first),
+        id(cantools.database.load_file),
+        id(cantools.database.load_string),
+    )
+    return db, list(messages)
 
 
 def source_address_message_name(message_name: str, source_address: int) -> str:

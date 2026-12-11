@@ -47,7 +47,11 @@ BO_ 258 BigEndian: 8 ECU
 BO_ 259 Long: 16 ECU
  SG_ Lo : 0|16@1+ (1,0) [0|65535] "" ECU
  SG_ Hi : 96|16@1+ (1,0) [0|65535] "" ECU
+BO_ 260 SlowFloat: 8 ECU
+ SG_ Flag : 0|1@1+ (1,0) [0|1] "" ECU
+ SG_ UnalignedF : 1|32@1- (1,0) [0|0] "" ECU
 SIG_VALTYPE_ 256 F : 1;
+SIG_VALTYPE_ 260 UnalignedF : 1;
 '''
 
 
@@ -79,7 +83,8 @@ def _expected(message, data: np.ndarray, lengths: np.ndarray) -> dict[str, list]
 
 
 @pytest.mark.parametrize('name, fast', [
-    ('LittleEndian', True), ('Muxed', True), ('Long', True), ('BigEndian', False),
+    ('LittleEndian', True), ('Muxed', True), ('Long', True), ('BigEndian', True),
+    ('SlowFloat', False),
 ])
 def test_each_row_decodes_what_cantools_decodes_from_the_bytes_it_holds(
         unit_db, name, fast):
@@ -100,7 +105,7 @@ def test_each_row_decodes_what_cantools_decodes_from_the_bytes_it_holds(
     assert all(not np.isnan(np.asarray(v)).all() for v in expected.values())
 
 
-@pytest.mark.parametrize('name', ['LittleEndian', 'Muxed', 'Long', 'BigEndian'])
+@pytest.mark.parametrize('name', ['LittleEndian', 'Muxed', 'Long', 'BigEndian', 'SlowFloat'])
 def test_without_lengths_or_with_whole_frames_nothing_changes(unit_db, name):
     message = unit_db.get_message_by_name(name)
     data, _lengths = _rows(message, 50, seed=7)

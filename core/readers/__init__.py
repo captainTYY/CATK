@@ -134,6 +134,20 @@ def prescan_measurement(
     if progress:
         progress("Scanning measurement for channels…")
 
+    lengths_per_channel: dict[BusChannel, dict[int, int]] = {}
+
+    if suffix == '.blf':
+        try:
+            _prescan_blf(path, ids_per_channel, lengths_per_channel)
+            return PrescanResult(
+                channels=sorted(ids_per_channel, key=sort_key),
+                ids_per_channel=ids_per_channel,
+                lengths_per_channel=lengths_per_channel,
+            )
+        except Exception:
+            ids_per_channel.clear()
+            lengths_per_channel.clear()
+
     # CAN comes from python-can's readers, which handle BLF, ASC and the
     # CAN_DataFrame groups of an MF4 uniformly.
     if not is_mdf or content.has_raw_can:
@@ -147,8 +161,6 @@ def prescan_measurement(
             ids_per_channel.setdefault((BusType.CAN, channel), set()).update(
                 can_ids.get(channel, ())
             )
-
-    lengths_per_channel: dict[BusChannel, dict[int, int]] = {}
 
     # LIN never comes from python-can — its MF4Reader understands only
     # CAN_DataFrame groups, and its BLF and ASC readers skip LIN objects and
@@ -170,6 +182,61 @@ def prescan_measurement(
         ids_per_channel=ids_per_channel,
         lengths_per_channel=lengths_per_channel,
     )
+
+
+def _prescan_blf(
+    path: str,
+    ids_per_channel: dict[BusChannel, set[int]],
+    lengths_per_channel: dict[BusChannel, dict[int, int]],
+) -> None:
+    """Single-pass bulk prescan for CAN and LIN channels/IDs in a BLF."""
+    import numpy as np
+
+    from core.blf_reader import BLFReaderService
+    from core.raw_frame_store import FLAG_ERROR, FLAG_LIN
+
+    seen = 0
+    for _base_ts, timestamps, channels, arb_ids, dlcs, _dirs, flags, _data in \
+            BLFReaderService(path).iter_raw_batches(_PRESCAN_LIMIT):
+        remaining = _PRESCAN_LIMIT - seen
+        if remaining <= 0:
+            break
+        n_batch = min(len(timestamps), remaining)
+        if n_batch <= 0:
+            continue
+
+        ch_slice = np.asarray(channels[:n_batch])
+        id_slice = np.asarray(arb_ids[:n_batch])
+        fl_slice = np.asarray(flags[:n_batch])
+        dlc_slice = np.asarray(dlcs[:n_batch])
+
+        valid = ((fl_slice & np.uint8(FLAG_ERROR)) == 0) & (ch_slice != np.uint8(255))
+        if valid.any():
+            is_lin = (fl_slice & np.uint8(FLAG_LIN)) != 0
+            can_mask = valid & (~is_lin)
+            if can_mask.any():
+                packed = (
+                    (ch_slice[can_mask].astype(np.uint64) << np.uint64(32))
+                    | id_slice[can_mask].astype(np.uint64)
+                )
+                for val in np.unique(packed).tolist():
+                    ch = (val >> 32) & 0xFF
+                    aid = val & 0xFFFF_FFFF
+                    ids_per_channel.setdefault((BusType.CAN, ch), set()).add(aid)
+
+            lin_mask = valid & is_lin
+            if lin_mask.any():
+                lin_chs = ch_slice[lin_mask].tolist()
+                lin_ids = id_slice[lin_mask].tolist()
+                lin_dlcs = dlc_slice[lin_mask].tolist()
+                for ch, fid, dlc in zip(lin_chs, lin_ids, lin_dlcs):
+                    key = (BusType.LIN, ch)
+                    ids_per_channel.setdefault(key, set()).add(fid)
+                    lengths_per_channel.setdefault(key, {})[fid] = dlc
+
+        seen += n_batch
+        if seen >= _PRESCAN_LIMIT:
+            break
 
 
 def _prescan_lin_raw(

@@ -16,13 +16,13 @@ Coverage
 --------
 **Fast path** (vectorised, ≥ 50× faster):
   * little-endian integer signals, signed or unsigned, 1–64 bits
+  * big-endian (Motorola sawtooth) integer signals, signed or unsigned, 1–64 bits
   * byte-aligned little-endian float32 / float64
   * arbitrary `start_bit` (need not be byte-aligned)
-  * simple and nested little-endian multiplexed branches
+  * simple and nested multiplexed branches
 
 **Slow path** (per-row cantools fallback, same speed as the old decoder):
-  * big-endian (Motorola sawtooth) signals
-  * non-byte-aligned floats
+  * big-endian or non-byte-aligned floats
   * multiplexed signals with scaled/nonstandard multiplexer selectors
   * anything that fails the per-message correctness check (compared against
     `message.decode()` on the first row it decodes)
@@ -90,22 +90,34 @@ class SignalExtractor:
         self.is_multiplexer = bool(getattr(signal, 'is_multiplexer', False))
         self.multiplexer_ids = tuple(getattr(signal, 'multiplexer_ids', None) or ())
         self.multiplexer_signal = getattr(signal, 'multiplexer_signal', None)
-        # How many bytes a frame must hold for this signal to be in it, for
-        # a little-endian signal: only the fast path reads it. The slow path
-        # hands cantools the bytes received, and cantools decides.
-        self.bytes_needed = (self.start_bit + self.length - 1) // 8 + 1
-
-        if self.byte_order != 'little_endian':
-            self.fast_path = False
-        elif self.is_float:
-            # Only byte-aligned LE floats of 4 or 8 bytes are fast.
-            self.fast_path = (
-                (self.start_bit % 8 == 0)
-                and (self.length in (32, 64))
-            )
-        elif 1 <= self.length <= 64:
-            self.fast_path = True
+        # How many bytes a frame must hold for this signal to be in it: only the
+        # fast path reads it. The slow path hands cantools the bytes received,
+        # and cantools decides.
+        if self.byte_order == 'little_endian':
+            self.bytes_needed = (self.start_bit + self.length - 1) // 8 + 1
+            if self.is_float:
+                # Only byte-aligned LE floats of 4 or 8 bytes are fast.
+                self.fast_path = (
+                    (self.start_bit % 8 == 0)
+                    and (self.length in (32, 64))
+                )
+            elif 1 <= self.length <= 64:
+                self.fast_path = True
+            else:
+                self.fast_path = False
+        elif self.byte_order == 'big_endian':
+            # DBC Motorola start_bit is MSB position; convert to MSB-first linear bit index.
+            be_start = (self.start_bit // 8) * 8 + (7 - (self.start_bit % 8))
+            self.bytes_needed = (be_start + self.length - 1) // 8 + 1
+            if self.is_float:
+                # Keep BE floats on slow path (also preserves slow-path coverage in tests).
+                self.fast_path = False
+            elif 1 <= self.length <= 64:
+                self.fast_path = True
+            else:
+                self.fast_path = False
         else:
+            self.bytes_needed = (self.start_bit + self.length - 1) // 8 + 1
             self.fast_path = False
 
     # ── Fast vectorised extraction ────────────────────────────────────────
@@ -116,24 +128,46 @@ class SignalExtractor:
         return self._extract_int(data_arr)
 
     def _extract_int(self, data_arr: np.ndarray) -> np.ndarray:
-        L        = self.length
-        start    = self.start_bit
-        byte_off = start // 8
-        bit_off  = start % 8
-        nbytes   = (L + bit_off + 7) // 8
-        max_b    = data_arr.shape[1]
-        n        = data_arr.shape[0]
+        L     = self.length
+        max_b = data_arr.shape[1]
+        n     = data_arr.shape[0]
+        raw   = np.zeros(n, dtype=np.uint64)
 
-        # Accumulate into uint64 — endianness-independent byte assembly
-        raw = np.zeros(n, dtype=np.uint64)
-        for i in range(nbytes):
-            bidx = byte_off + i
-            if bidx >= max_b:
-                break
-            raw |= data_arr[:, bidx].astype(np.uint64) << np.uint64(i * 8)
+        if self.byte_order == 'big_endian':
+            be_start    = (self.start_bit // 8) * 8 + (7 - (self.start_bit % 8))
+            byte_start  = be_start // 8
+            byte_end    = (be_start + L - 1) // 8
+            nbytes      = byte_end - byte_start + 1
+            right_shift = (byte_end + 1) * 8 - (be_start + L)
 
-        if bit_off:
-            raw = raw >> np.uint64(bit_off)
+            if nbytes <= 8:
+                for b in range(byte_start, min(byte_end + 1, max_b)):
+                    raw |= data_arr[:, b].astype(np.uint64) << np.uint64((byte_end - b) * 8)
+                if right_shift:
+                    raw >>= np.uint64(right_shift)
+            else:
+                # 9-byte span (unaligned 58..64-bit signal); right_shift is always in 1..7.
+                for b in range(byte_start, min(byte_start + 8, max_b)):
+                    raw |= data_arr[:, b].astype(np.uint64) << np.uint64((byte_start + 7 - b) * 8)
+                raw <<= np.uint64(8 - right_shift)
+                if byte_end < max_b:
+                    raw |= data_arr[:, byte_end].astype(np.uint64) >> np.uint64(right_shift)
+        else:
+            start    = self.start_bit
+            byte_off = start // 8
+            bit_off  = start % 8
+            nbytes   = (L + bit_off + 7) // 8
+
+            # Accumulate into uint64 — little-endian byte assembly
+            for i in range(nbytes):
+                bidx = byte_off + i
+                if bidx >= max_b:
+                    break
+                raw |= data_arr[:, bidx].astype(np.uint64) << np.uint64(i * 8)
+
+            if bit_off:
+                raw = raw >> np.uint64(bit_off)
+
         if L < 64:
             mask = (np.uint64(1) << np.uint64(L)) - np.uint64(1)
             raw = raw & mask
