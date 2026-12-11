@@ -693,25 +693,29 @@ def test_window_dividers_contrast_with_the_plot_background(windows, qapp, backgr
     grip = panel._window_grips[0]
 
     def painted_colours():
-        # grab() fills the widget's own background first, so judge the divider
-        # by its line: the centre row runs the full width in one colour.
+        # Left segment overlays the light #f6f7f9 legend; right segment overlays the plot.
         image = grip.grab().toImage()
         row = image.height() // 2
-        colours = {image.pixelColor(x, row).name() for x in range(image.width())}
-        assert len(colours) == 1, colours
-        return colours
+        split_x = max(0, min(image.width(), panel.window_list_grip.column_width()))
+        left = {image.pixelColor(x, row).name() for x in range(0, split_x)}
+        right = {image.pixelColor(x, row).name() for x in range(split_x, image.width())}
+        assert len(left) == 1, left
+        assert len(right) == 1, right
+        return next(iter(left)), next(iter(right))
 
     panel.set_background_color(background)
     settle(qapp)
     base = _luminance(background)
-    for colour in painted_colours():
-        assert abs(_luminance(colour) - base) >= .5, colour
+    left_c, right_c = painted_colours()
+    assert abs(_luminance(left_c) - _luminance('#f6f7f9')) >= .4, left_c
+    assert abs(_luminance(right_c) - base) >= .5, right_c
 
     panel.set_background_color('#ffffff' if background != '#ffffff' else '#000000')
     settle(qapp)
     base = 1 - base
-    for colour in painted_colours():
-        assert abs(_luminance(colour) - base) >= .5, colour
+    left_c, right_c = painted_colours()
+    assert abs(_luminance(left_c) - _luminance('#f6f7f9')) >= .4, left_c
+    assert abs(_luminance(right_c) - base) >= .5, right_c
 
 
 def _label_series(name, labels):
@@ -782,10 +786,11 @@ def test_long_enum_keeps_e702_signal_names_readable(windows, qapp):
     panel.move_cursor1(5)
     settle(qapp)
     trees = [tree for _widget, tree in panel._window_widgets.values()]
-    assert all(tree.columnWidth(0) >= plot_windows._SIGNAL_NAME_FLOOR for tree in trees)
+    floor = plot_windows._SIGNAL_NAME_FLOOR - plot_windows.WindowDragHandle.WIDTH - 4
+    assert all(tree.columnWidth(0) >= floor for tree in trees)
     fm = trees[0].fontMetrics()
     assert trees[1].columnWidth(0) >= fm.horizontalAdvance('HMI_HMISts_FL') + 56
-    assert trees[2].columnWidth(0) >= plot_windows._SIGNAL_NAME_FLOOR
+    assert trees[2].columnWidth(0) >= floor
 
 
 def test_list_divider_double_click_autofits_long_signal_name_and_drag_rebalances(windows, qapp):
@@ -818,3 +823,219 @@ def test_list_divider_double_click_autofits_long_signal_name_and_drag_rebalances
     assert grip.preferred_width <= grip.parentWidget().width() - grip.MIN_PLOT_WIDTH
     assert trees[0].columnWidth(1) <= before_c1
     assert trees[0].columnWidth(0) + trees[0].columnWidth(1) <= trees[0].width()
+
+
+def test_add_window_places_divider_tightly_below_populated_signals(windows, qapp):
+    panel = windows
+    for i in range(5):
+        s = series(f'Sig_{i}')
+        panel.add_series(s.key, s)
+    settle(qapp)
+    panel.new_window()
+    settle(qapp)
+    available = panel._stacked_scroll.viewport().height() - plot_windows.RULER_HEIGHT
+    assert len(panel._window_heights) == 2
+    assert panel._window_heights[0] < available / 2
+    assert panel._window_heights[1] > panel._window_heights[0]
+    assert_tiles(panel)
+
+
+def test_window_signals_multiselect_delete_and_click_does_not_clear(windows, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    panel = windows
+    a, b, c = series('A'), series('B'), series('C')
+    for s in (a, b, c):
+        panel.add_series(s.key, s)
+    settle(qapp)
+
+    tree = panel._window_widgets[0][1]
+    tree.rows[a.key].setSelected(True)
+    tree.rows[b.key].setSelected(True)
+    tree.select()
+    settle(qapp)
+    assert panel.selected_keys() == [a.key, b.key]
+
+    # Clicking inside the embedded signal list must NOT trigger plot-area clearSelection().
+    proxy = panel._window_widgets[0][0].graphicsProxyWidget()
+    center_scene = proxy.sceneBoundingRect().center()
+    class _FakeEvent:
+        def button(self): return Qt.MouseButton.LeftButton
+        def scenePos(self): return center_scene
+    panel._on_stacked_scene_click(_FakeEvent())
+    assert panel.selected_keys() == [a.key, b.key]
+
+    QTest.keyClick(tree, Qt.Key.Key_Delete)
+    settle(qapp)
+    assert panel.plotted_keys() == [c.key]
+    panel.undo()
+    settle(qapp)
+    assert set(panel.plotted_keys()) == {a.key, b.key, c.key}
+
+
+def test_same_window_signal_drag_reorders_and_window_handle_reorders_windows(windows, qapp):
+    panel = windows
+    a, b, c = series('A'), series('B'), series('C')
+    panel.add_series(a.key, a)
+    panel.add_series(b.key, b)
+    panel.new_window()
+    panel.add_series(c.key, c)
+    settle(qapp)
+
+    # Active handle follows window activation and stays slim.
+    assert plot_windows.WindowDragHandle.WIDTH <= 6
+    assert panel._window_widgets[0][1]._drag_handle.width() == plot_windows.WindowDragHandle.WIDTH
+    assert panel._window_widgets[1][1]._drag_handle.is_active_window()
+    assert not panel._window_widgets[0][1]._drag_handle.is_active_window()
+    plot_windows.activate(panel, 0)
+    assert panel._window_widgets[0][1]._drag_handle.is_active_window()
+
+    # Reorder signals within window 0 (move B to index 0).
+    assert plot_windows.move_signals_to_window(panel, [b.key], 0, insert_index=0)
+    settle(qapp)
+    assert panel._stacked_row_keys[0] == [b.key, a.key]
+    panel.undo()
+    settle(qapp)
+    assert panel._stacked_row_keys[0] == [a.key, b.key]
+
+    # Reorder windows (move window 1 above window 0).
+    assert plot_windows.reorder_window(panel, 1, 0)
+    settle(qapp)
+    assert [spec['id'] for spec in panel._window_specs] == [1, 0]
+    panel.undo()
+    settle(qapp)
+    assert [spec['id'] for spec in panel._window_specs] == [0, 1]
+
+
+def test_signal_menu_default_order_puts_remove_first_and_persists_custom_order(windows, qapp, tmp_path, monkeypatch):
+    from gui import app_data
+
+    monkeypatch.setenv(app_data.DATA_DIR_ENV_VAR, str(tmp_path))
+    panel = windows
+    a = series('A')
+    panel.add_series(a.key, a)
+    settle(qapp)
+
+    menu = panel._build_signal_menu([a.key], window_id=0)
+    labels = [act.text() for act in menu.actions() if not act.isSeparator() and act.text()]
+    assert labels[0] == 'Remove selected signal'
+    assert labels.index('Remove selected signal') < labels.index('上移窗口')
+    assert labels.index('Remove selected signal') < labels.index('Signal name display')
+    assert labels[-1] == '自定义右键菜单顺序…'
+    menu.deleteLater()
+
+    custom = ['background_color', 'name_display', 'remove_selected']
+    panel.set_signal_menu_order(custom, persist=True)
+    panel._signal_menu_order = None  # force reload from disk
+    reloaded = panel.signal_menu_order()
+    assert reloaded[:3] == custom
+
+    menu2 = panel._build_signal_menu([a.key], window_id=0)
+    labels2 = [act.text() for act in menu2.actions() if not act.isSeparator() and act.text()]
+    assert labels2[0] == 'Set plot background color...'
+    assert labels2[1] == 'Signal name display'
+    assert labels2[2] == 'Remove selected signal'
+    menu2.deleteLater()
+
+
+def _gap_under_last_signal(panel):
+    """Pixels between the last signal row of the newest window with signals and the divider under it."""
+    from PySide6.QtCore import QPoint
+    index = len(panel._window_specs) - 2
+    tree = panel._window_widgets[panel._window_specs[index]['id']][1]
+    rows = tree.topLevelItemCount()
+    header = 0 if tree.isHeaderHidden() else tree.header().height()
+    last_row_bottom = tree.mapToGlobal(QPoint(0, header + rows*tree.sizeHintForRow(0))).y()
+    grip = panel._window_grips[index]
+    return grip.mapToGlobal(QPoint(0, grip.height()//2)).y() - last_row_bottom
+
+
+@pytest.mark.parametrize('count', [1, 2, 4, 7])
+def test_add_window_divider_sits_just_under_the_last_signal_row(windows, qapp, count):
+    panel = windows
+    for index in range(count):
+        panel.add_series(f'Row_{index}', series(f'Row_{index}'))
+    settle(qapp)
+    panel.new_window()
+    settle(qapp)
+    assert _gap_under_last_signal(panel) == pytest.approx(plot_windows.TIGHT_PADDING, abs=1)
+    assert_tiles(panel)
+
+
+def test_add_window_tightens_the_last_window_the_user_had_dragged(windows, qapp):
+    from tests.test_edge_tab import drag
+    panel = windows
+    for index in range(3):
+        if index:
+            panel.new_window()
+        panel.add_series(f'Dragged_{index}', series(f'Dragged_{index}'))
+        settle(qapp)
+    # Tightening the window before it by hand flags the last window too and
+    # leaves it as tall as all the spare space.
+    drag(panel._window_grips[1], dy=-2000)
+    settle(qapp)
+    assert panel._window_specs[-1]['height_is_manual']
+    assert panel._window_heights[-1] > 400
+    kept = panel._window_heights[:-1]
+    panel.new_window()
+    settle(qapp)
+    assert _gap_under_last_signal(panel) == pytest.approx(plot_windows.TIGHT_PADDING, abs=1)
+    assert panel._window_heights[:2] == kept
+    assert_tiles(panel)
+
+
+def test_each_added_window_ends_under_its_signals_down_a_long_list(windows, qapp):
+    panel = windows
+    for index in range(6):
+        if index:
+            panel.new_window()
+            settle(qapp)
+            assert _gap_under_last_signal(panel) == pytest.approx(plot_windows.TIGHT_PADDING, abs=1)
+        panel.add_series(f'List_{index}', series(f'List_{index}'))
+        settle(qapp)
+    panel.new_window()
+    settle(qapp)
+    assert _gap_under_last_signal(panel) == pytest.approx(plot_windows.TIGHT_PADDING, abs=1)
+    # The tightened windows leave the newest one on screen without scrolling.
+    assert_tiles(panel)
+
+
+def test_add_window_scrolls_to_the_new_window_below_the_fold(windows, qapp):
+    from PySide6.QtCore import QPoint
+    panel = windows
+    for index in range(7):
+        if index:
+            panel.new_window()
+            settle(qapp)
+        for row in range(4):
+            panel.add_series(f'Fold_{index}_{row}', series(f'Fold_{index}_{row}'))
+        settle(qapp)
+    bar = panel._stacked_scroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(0)
+    settle(qapp)
+    panel.new_window()
+    settle(qapp)
+    assert bar.value() == bar.maximum()
+    viewport = panel._stacked_scroll.viewport()
+    grip = panel._window_grips[-1]
+    assert viewport.rect().contains(grip.mapTo(viewport, QPoint(0, grip.height()//2)))
+    assert _gap_under_last_signal(panel) == pytest.approx(plot_windows.TIGHT_PADDING, abs=1)
+    assert_tiles(panel)
+
+
+def test_undo_after_add_window_gives_the_last_window_its_height_back(windows, qapp):
+    panel = windows
+    a = series('A')
+    panel.add_series(a.key, a)
+    settle(qapp)
+    before = panel.window_layout()
+    panel.new_window()
+    settle(qapp)
+    assert panel._window_specs[0]['height_is_manual']
+    panel.undo()
+    settle(qapp)
+    assert [spec['height'] for spec in panel._window_specs] == [window['height'] for window in before]
+    assert 'height_is_manual' not in panel._window_specs[0]
+    assert panel._window_heights == [panel._stacked_scroll.viewport().height() - plot_windows.RULER_HEIGHT]

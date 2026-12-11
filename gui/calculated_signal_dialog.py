@@ -46,6 +46,7 @@ from core.calculated_signals import (
 from core.formula_catalog import CATEGORY_ORDER, CatalogEntry
 from core.formula_library import load_formula_library, save_formula_library
 from core.signal_store import SignalSeries
+from gui import ui_style
 from gui.insert_function_dialog import InsertFunctionDialog
 
 
@@ -597,11 +598,11 @@ class CalculatedSignalDialog(QDialog):
             self._reject_excluded_references()
             parse_formula(self.formula_edit.toPlainText(), self._available_keys)
         except CalculatedSignalError as exc:
-            self.validation_label.setStyleSheet("color: #b00020;")
+            self.validation_label.setStyleSheet(f"color: {ui_style.tokens().invalid_ink};")
             self.validation_label.setText(str(exc))
             self.save_button.setEnabled(False)
             return
-        self.validation_label.setStyleSheet("color: #187a28;")
+        self.validation_label.setStyleSheet(f"color: {ui_style.tokens().valid_ink};")
         self.validation_label.setText("Formula is valid")
         self.save_button.setEnabled(True)
 

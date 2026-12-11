@@ -15,18 +15,21 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QFileDialog,
     QDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -74,7 +77,7 @@ from core.project_config import normalise_project
 from core.signal_inheritance import recording_family
 from gui import signal_inheritance
 from gui import analysis_templates
-from gui import app_data, app_log, session_restore
+from gui import app_data, app_log, session_restore, ui_style
 from gui.brand_logo import BrandLogo, leave_logo_unframed
 from gui.dbc_manager import DBCManagerDialog
 from gui.edge_tab import EdgeTab
@@ -305,6 +308,11 @@ class MainWindow(QMainWindow):
         self._user_settings_path = (
             self._settings_folder() / 'osvanta_user_settings.json'
         )
+        self._ui_theme_mode = ui_style.normalise_theme_mode(
+            read_setting(self._user_settings_path, 'ui_theme', ui_style.DEFAULT_THEME_MODE)
+        )
+        self._applying_theme = False
+        self._apply_theme_to_app(self._ui_theme_mode)
         # Store keys plotted by the most recent plot_finding() call — cleared
         # and replaced (not accumulated) on each subsequent finding click.
         self._finding_plot_keys: set[str] = set()
@@ -633,6 +641,7 @@ class MainWindow(QMainWindow):
         bottom_title, self.bottom_toggle_btn = self._make_dock_title(
             'Log / Diagnostics / Measurement', '▼', self._toggle_bottom_panel)
         self.bottom_dock.setTitleBarWidget(bottom_title)
+        self._dock_title_bars = [left_title, bottom_title]
 
         self.resizeDocks([self.left_dock], [224], Qt.Orientation.Horizontal)
 
@@ -791,6 +800,22 @@ class MainWindow(QMainWindow):
         self.tools_menu = ToolsMenu(self)
         self.tools_menu.convert_action.triggered.connect(self.show_converter)
         self.tools_menu.addAction(self.bottom_dock.toggleViewAction())
+        self.tools_menu.addSeparator()
+        self.theme_menu = self.tools_menu.addMenu('Theme')
+        self._theme_action_group = QActionGroup(self.theme_menu)
+        self._theme_action_group.setExclusive(True)
+        self._theme_actions: dict[str, QAction] = {}
+        for mode, label in (
+            ('dark', '夜间模式 (Dark)'),
+            ('light', '日间模式 (Light)'),
+            ('system', '跟随系统 (System)'),
+        ):
+            act = self.theme_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(mode)
+            act.triggered.connect(lambda _checked=False, m=mode: self.set_ui_theme(m))
+            self._theme_action_group.addAction(act)
+            self._theme_actions[mode] = act
         self._add_menu_button(toolbar, self.tools_menu)
         toolbar.addSeparator()
 
@@ -802,6 +827,16 @@ class MainWindow(QMainWindow):
         self.addAction(self.help_menu.guide_action)
         self._add_menu_button(toolbar, self.help_menu)
 
+        self.theme_toggle_btn = QToolButton()
+        self.theme_toggle_btn.setObjectName('themeToggleBtn')
+        self.theme_toggle_btn.setCheckable(True)
+        self.theme_toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.theme_toggle_btn.setIconSize(QSize(15, 15))
+        self.theme_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.theme_toggle_btn.clicked.connect(self._toggle_ui_theme)
+        self.title_row.add_end_widget(self.theme_toggle_btn)
+        self._apply_ui_theme_styles()
+
     @staticmethod
     def _add_menu_button(toolbar: QToolBar, menu: QMenu) -> None:
         """A button in the top row that opens menu at a click."""
@@ -811,7 +846,10 @@ class MainWindow(QMainWindow):
 
     def _build_shortcuts(self) -> None:
         # Ctrl+O, Ctrl+S, Ctrl+E and F9 belong to the top row's actions.
-        QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.plot_panel.remove_selected_series)
+        self._delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self._shortcut_delete)
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._sync_delete_shortcut)
         QShortcut(QKeySequence('F'), self, activated=self.plot_panel.fit_to_window)
         QShortcut(QKeySequence('V'), self, activated=self.plot_panel.fit_vertical)
         QShortcut(QKeySequence('Z'), self, activated=self.btn_zoom_rect.toggle)
@@ -829,6 +867,25 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+Shift+R'), self, activated=self.show_raw_frames)
         QShortcut(QKeySequence('Ctrl+Alt+D'), self, activated=self.toggle_debug_mode)
         QShortcut(QKeySequence('Ctrl+Z'), self, activated=self.plot_panel.undo)
+
+    def _sync_delete_shortcut(self, _old, new) -> None:
+        try:
+            shortcut = getattr(self, '_delete_shortcut', None)
+            if shortcut is None:
+                return
+            text_input = isinstance(new, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox))
+            shortcut.setEnabled(not text_input)
+        except RuntimeError:
+            pass
+
+    def _shortcut_delete(self) -> None:
+        focus = QApplication.focusWidget()
+        if focus is not None and (focus is self.log_explorer or self.log_explorer.isAncestorOf(focus)):
+            self.log_explorer._delete_current_selection()
+            return
+        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)):
+            return
+        self.plot_panel.remove_selected_series()
 
     def toggle_debug_mode(self) -> None:
         """Toggle the hidden, session-only CAN load forensic mode."""
@@ -3680,6 +3737,83 @@ class MainWindow(QMainWindow):
         self._session_settled = True
         self._session_timer.stop()
         return True
+
+    def _apply_theme_to_app(self, mode: str) -> str:
+        self._applying_theme = True
+        try:
+            return ui_style.apply_app_theme(mode, QApplication.instance())
+        finally:
+            self._applying_theme = False
+
+    def set_ui_theme(self, mode: str, *, persist: bool = True) -> str:
+        """Switch UI theme ('dark', 'light', or 'system'), optionally persisting it."""
+        self._ui_theme_mode = ui_style.normalise_theme_mode(mode)
+        resolved = self._apply_theme_to_app(self._ui_theme_mode)
+        self._apply_ui_theme_styles()
+        if persist:
+            try:
+                write_setting(self._user_settings_path, 'ui_theme', self._ui_theme_mode)
+            except OSError:
+                pass
+        return resolved
+
+    def _toggle_ui_theme(self) -> None:
+        target = 'light' if ui_style.active_theme() == 'dark' else 'dark'
+        self.set_ui_theme(target)
+
+    def _apply_ui_theme_styles(self) -> None:
+        resolved = ui_style.active_theme()
+        t = ui_style.tokens(resolved)
+        self.setStyleSheet(ui_style.main_window_qss(resolved))
+        self.title_row.setStyleSheet(ui_style.title_bar_qss(resolved))
+        self.log_explorer.setStyleSheet(ui_style.log_explorer_qss(resolved))
+        self.signal_tree.setStyleSheet(ui_style.signal_tree_qss(resolved))
+        self.playback.setStyleSheet(ui_style.playback_bar_qss(resolved))
+        self.plot_button_row.setStyleSheet(ui_style.plot_toolbar_qss(resolved))
+        self.bottom_tabs.setStyleSheet(ui_style.bottom_tabs_qss(resolved))
+        dock_qss = ui_style.dock_title_qss(resolved)
+        for bar in getattr(self, '_dock_title_bars', ()):
+            bar.setStyleSheet(dock_qss)
+        for label in (self.status_state_label, self.status_next_step_label):
+            label.setStyleSheet(f'color: {t.status_ink}; padding: 0 6px;')
+        self.debug_mode_label.setStyleSheet(
+            f'color: {t.debug_badge}; font-weight: bold; padding-right: 10px;'
+        )
+        self.plot_panel.apply_theme()
+        self.brand_logo.update()
+        self.decode_button.update()
+        self.title_row.update()
+        for btn in self.title_row.window_buttons():
+            btn.update()
+        action = getattr(self, '_theme_actions', {}).get(self._ui_theme_mode)
+        if action is not None:
+            action.setChecked(True)
+        btn = getattr(self, 'theme_toggle_btn', None)
+        if btn is not None:
+            is_dark = (resolved == 'dark')
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(is_dark)
+                btn.setIcon(plot_icon('theme_moon' if is_dark else 'theme_sun'))
+                btn.setText('夜间' if is_dark else '日间')
+                btn.setToolTip(
+                    '当前：夜间模式（点击切换到日间模式）'
+                    if is_dark else
+                    '当前：日间模式（点击切换到夜间模式）'
+                )
+            finally:
+                btn.blockSignals(False)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if (not getattr(self, '_applying_theme', False)
+                and getattr(self, '_ui_theme_mode', None) == 'system'
+                and event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange)
+                and hasattr(self, 'theme_toggle_btn')):
+            prev = ui_style.active_theme()
+            resolved = self._apply_theme_to_app('system')
+            if resolved != prev:
+                self._apply_ui_theme_styles()
 
     def closeEvent(self, event) -> None:
         # Asked first: Cancel must find the window as the user left it.

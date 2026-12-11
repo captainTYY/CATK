@@ -16,7 +16,7 @@ sample is grey; one sampled at that row's time is in the text colour.
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QTableView,
@@ -154,13 +154,22 @@ class TabularView(QWidget):
         layout.addWidget(self.table, 1)
         QShortcut(QKeySequence.StandardKey.Copy, self.table, activated=self.copy_selection)
 
-    def set_series(self, series: list[SignalSeries]) -> None:
+    def refresh_theme(self) -> None:
         palette = self.palette()
         text, base = palette.text().color(), palette.base().color()
         self.model.held_color = QColor(
             *(round(t + (b - t) * _HELD_SHADE) for t, b in (
                 (text.red(), base.red()), (text.green(), base.green()),
                 (text.blue(), base.blue()))))
+        self.table.viewport().update()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
+            self.refresh_theme()
+
+    def set_series(self, series: list[SignalSeries]) -> None:
+        self.refresh_theme()
         self.model.set_series(series)
         rows = self.model.rowCount()
         note = (f'{rows:,} rows, the first {rows:,} only' if self.model.truncated

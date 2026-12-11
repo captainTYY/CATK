@@ -70,6 +70,15 @@ def open_tree_menu(qapp, tree, position):
     qapp.processEvents()
 
 
+def blank_point(tree):
+    """A point in a signal list below its last row. A window tightened by
+    add_window() leaves only a few pixels there, so the point follows the rows."""
+    top = 0
+    if tree.topLevelItemCount():
+        top = tree.visualItemRect(tree.topLevelItem(tree.topLevelItemCount() - 1)).bottom() + 1
+    return QPoint(20, (top + tree.viewport().height() - 1) // 2)
+
+
 def open_header_menu(qapp, tree):
     assert tree.header().isVisible()
     tree.header().customContextMenuRequested.emit(tree.header().rect().center())
@@ -78,7 +87,7 @@ def open_header_menu(qapp, tree):
 
 def open_window_menu(qapp, tree):
     if tree.isHeaderHidden():
-        position = QPoint(20, tree.viewport().height() - 20)
+        position = blank_point(tree)
         assert tree.itemAt(position) is None
         open_tree_menu(qapp, tree, position)
     else:
@@ -238,7 +247,7 @@ def test_window_operations_are_available_on_every_context_surface(windows, qapp,
         else:
             position = (tree.visualItemRect(tree.topLevelItem(0)).center()
                         if surface in ('signal', 'unavailable')
-                        else QPoint(20, tree.viewport().height() - 20))
+                        else blank_point(tree))
             open_tree_menu(qapp, tree, position)
 
     def inspect(menu):
@@ -464,7 +473,7 @@ def test_axis_menu_is_available_without_a_signal_at_the_click(windows, qapp, sur
             QTest.mouseClick(panel.glw.viewport(), Qt.MouseButton.RightButton, pos=position)
             qapp.processEvents()
         else:
-            position = QPoint(20, tree.viewport().height() - 20)
+            position = blank_point(tree)
             assert tree.itemAt(position) is None
             open_tree_menu(qapp, tree, position)
 

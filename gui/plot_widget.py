@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QScrollArea,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QInputDialog,
     QGraphicsRectItem,
     QGraphicsTextItem,
@@ -35,8 +37,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
@@ -58,7 +63,110 @@ from gui.edge_tab import _mix
 SEPARATOR = '   |   '
 from gui.signal_tree import SignalTreeWidget
 from gui.time_axis import TimeAxis
-from gui import plot_windows, observation_style
+from gui import app_data, observation_style, plot_windows, ui_style, user_settings
+
+
+SIGNAL_MENU_ITEMS: tuple[tuple[str, str], ...] = (
+    ('remove_selected', '移除选中信号 (Remove selected signal)'),
+    ('change_color', '修改信号颜色 (Change signal color...)'),
+    ('line_style', '线型 (Line style)'),
+    ('window_axis_mode', '此窗口 Y 轴'),
+    ('window_close', '关闭此窗口及其曲线'),
+    ('remove_all', '移除全部信号 (Remove all signals)'),
+    ('group_selected', '分组选中信号 (Group selected…)'),
+    ('window_manage', '窗口管理（设为目标 / 重命名 / 上移 / 下移）'),
+    ('multi_axis', '多轴设置（选择轴 / 独立轴）'),
+    ('name_display', '信号名称显示 (Signal name display)'),
+    ('background_color', '背景颜色 (Set plot background color...)'),
+    ('markers', '标记与事件 (Add marker / Show events)'),
+)
+DEFAULT_SIGNAL_MENU_ORDER: list[str] = [item_id for item_id, _label in SIGNAL_MENU_ITEMS]
+_SIGNAL_MENU_LABELS: dict[str, str] = dict(SIGNAL_MENU_ITEMS)
+
+
+def normalise_signal_menu_order(order) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    if isinstance(order, (list, tuple)):
+        for item_id in order:
+            key = str(item_id)
+            if key in _SIGNAL_MENU_LABELS and key not in seen:
+                seen.add(key)
+                result.append(key)
+    for item_id in DEFAULT_SIGNAL_MENU_ORDER:
+        if item_id not in seen:
+            seen.add(item_id)
+            result.append(item_id)
+    return result
+
+
+class _SignalMenuOrderDialog(QDialog):
+    """Allow the user to reorder or pin favorite context-menu sections."""
+
+    def __init__(self, order: list[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle('自定义右键菜单顺序')
+        self.resize(400, 420)
+        layout = QVBoxLayout(self)
+        hint = QLabel('上下拖动或使用右侧按钮调整菜单项顺序（最上面显示在最前面）：')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        body = QHBoxLayout()
+        self.list_widget = QListWidget()
+        self.list_widget.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.list_widget.setDefaultDropAction(Qt.DropAction.MoveAction)
+        body.addWidget(self.list_widget, 1)
+
+        btns = QVBoxLayout()
+        top_btn = QPushButton('置顶')
+        up_btn = QPushButton('上移')
+        down_btn = QPushButton('下移')
+        reset_btn = QPushButton('恢复默认')
+        for b in (top_btn, up_btn, down_btn, reset_btn):
+            btns.addWidget(b)
+        btns.addStretch(1)
+        body.addLayout(btns)
+        layout.addLayout(body, 1)
+
+        top_btn.clicked.connect(lambda: self._move('top'))
+        up_btn.clicked.connect(lambda: self._move(-1))
+        down_btn.clicked.connect(lambda: self._move(1))
+        reset_btn.clicked.connect(lambda: self._populate(DEFAULT_SIGNAL_MENU_ORDER))
+        self._populate(order)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _populate(self, order: list[str]) -> None:
+        self.list_widget.clear()
+        for item_id in normalise_signal_menu_order(order):
+            item = QListWidgetItem(_SIGNAL_MENU_LABELS[item_id])
+            item.setData(Qt.ItemDataRole.UserRole, item_id)
+            self.list_widget.addItem(item)
+        if self.list_widget.count():
+            self.list_widget.setCurrentRow(0)
+
+    def _move(self, direction) -> None:
+        row = self.list_widget.currentRow()
+        if row < 0:
+            return
+        target = 0 if direction == 'top' else row + int(direction)
+        if not 0 <= target < self.list_widget.count() or target == row:
+            return
+        item = self.list_widget.takeItem(row)
+        self.list_widget.insertItem(target, item)
+        self.list_widget.setCurrentRow(target)
+
+    def order(self) -> list[str]:
+        return normalise_signal_menu_order([
+            self.list_widget.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.list_widget.count())
+        ])
 
 
 # A cursor is black on a light plot background and white on a dark one.
@@ -989,6 +1097,7 @@ class PlotPanel(QWidget):
         self._gap_regions = []
         self._playback_readout = False
         self._current_key: str | None = None
+        self._signal_menu_order: list[str] | None = None
         self._cursor_label_base = 'Click the plot to place Cursor 1'
         self._show_points = False
         self._line_width = None
@@ -4542,6 +4651,10 @@ class PlotPanel(QWidget):
             self._rebuild_curves()
 
     def selected_keys(self) -> list[str]:
+        if self._windows_mode and self._window_widgets:
+            win_keys = plot_windows.selected_keys(self)
+            if win_keys:
+                return win_keys
         keys: list[str] = []
         seen: set[str]  = set()
         for index in self.table.selectionModel().selectedRows():
@@ -4906,9 +5019,9 @@ class PlotPanel(QWidget):
     """
 
     def _make_menu(self, parent=None) -> QMenu:
-        """Create a QMenu with a fixed dark style (Fix 3: immune to white background)."""
+        """Create a themed QMenu."""
         menu = QMenu(parent or self)
-        menu.setStyleSheet(self._MENU_STYLE)
+        menu.setStyleSheet(ui_style.menu_qss())
         return menu
 
     # ── Group header rows ────────────────────────────────────────────────
@@ -5323,117 +5436,194 @@ class PlotPanel(QWidget):
             self._group_colors[new_name] = self._group_colors.pop(old_name)
         self._rebuild_curves(preserve_selection=True)
 
+    def signal_menu_order(self) -> list[str]:
+        if self._signal_menu_order is None:
+            saved = user_settings.read_setting(
+                app_data.folder() / 'osvanta_user_settings.json',
+                'signal_context_menu_order',
+            )
+            self._signal_menu_order = normalise_signal_menu_order(saved)
+        return list(self._signal_menu_order)
+
+    def set_signal_menu_order(self, order: list[str], *, persist: bool = True) -> list[str]:
+        cleaned = normalise_signal_menu_order(order)
+        self._signal_menu_order = cleaned
+        if persist:
+            try:
+                user_settings.write_setting(
+                    app_data.folder() / 'osvanta_user_settings.json',
+                    'signal_context_menu_order',
+                    cleaned,
+                )
+            except OSError:
+                pass
+        return list(cleaned)
+
+    def _customize_signal_menu_order(self) -> None:
+        dialog = _SignalMenuOrderDialog(self.signal_menu_order(), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.set_signal_menu_order(dialog.order(), persist=True)
+
+    def _build_signal_menu(self, selected_keys: list,
+                           time_s: float | None = None, *, window_id: int | None = None) -> QMenu:
+        """Build the signal/window context menu in user-configured section order."""
+        menu = self._make_menu()
+        has_sel = bool(selected_keys)
+        has_one = len(selected_keys) == 1
+        in_windows = bool(self._windows_mode and window_id is not None)
+
+        def _append_section(section_id: str) -> bool:
+            if section_id == 'remove_selected':
+                rm_label = ('Remove selected signals' if len(selected_keys) > 1
+                            else 'Remove selected signal')
+                rm = QAction(rm_label, menu)
+                rm.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+                rm.setShortcutVisibleInContextMenu(True)
+                rm.triggered.connect(self.remove_selected_series)
+                rm.setEnabled(has_sel)
+                menu.addAction(rm)
+                return True
+            if section_id == 'change_color':
+                act_color = QAction('Change signal color...', menu)
+                if has_one:
+                    act_color.triggered.connect(lambda: self._choose_color_for_key(str(selected_keys[0])))
+                act_color.setEnabled(has_one)
+                menu.addAction(act_color)
+                return True
+            if section_id == 'line_style':
+                key_one = str(selected_keys[0]) if has_one else ''
+                current_style = (
+                    self._items[key_one].line_style if key_one in self._items else None
+                )
+                style_menu = self._make_menu(menu)
+                style_menu.setTitle('Line style')
+                for name, (label, _qt_style) in LINE_STYLES.items():
+                    style_act = QAction(label, style_menu, checkable=True)
+                    style_act.setChecked(name == current_style)
+                    if has_one:
+                        style_act.triggered.connect(
+                            lambda _checked=False, k=key_one, n=name:
+                            self.set_series_line_style(k, n)
+                        )
+                    style_menu.addAction(style_act)
+                style_menu.setEnabled(has_one)
+                menu.addMenu(style_menu)
+                return True
+            if section_id == 'window_axis_mode':
+                if not in_windows:
+                    return False
+                plot_windows.add_window_axis_action(self, menu, window_id)
+                return True
+            if section_id == 'window_close':
+                if not in_windows:
+                    return False
+                plot_windows.add_window_close_action(self, menu, window_id)
+                return True
+            if section_id == 'remove_all':
+                self._add_remove_all_action(menu)
+                return True
+            if section_id == 'group_selected':
+                grp_act = QAction('Group selected…', menu)
+                grp_act.triggered.connect(self.group_selected)
+                grp_act.setEnabled(has_sel)
+                menu.addAction(grp_act)
+                if self._multistack_mode:
+                    self._add_move_to_new_stack_action(menu, selected_keys)
+                return True
+            if section_id == 'window_manage':
+                if not in_windows:
+                    return False
+                plot_windows.add_window_manage_actions(self, menu, window_id)
+                return True
+            if section_id == 'multi_axis':
+                if not self._multi_axis:
+                    return False
+                sel_signals = [k for k in selected_keys if k in self._items]
+                _keys_snap = list(selected_keys)
+                axis_menu = self._make_menu(menu)
+                axis_menu.setTitle('选择轴')
+                auto_act = QAction('自动（按单位）', axis_menu, checkable=True)
+                current_keys = {self._effective_key(k) for k in sel_signals}
+                auto_act.setChecked(not any(
+                    self._items[k].own_axis or self._items[k].axis_override
+                    for k in sel_signals))
+                auto_act.setEnabled(has_sel)
+                auto_act.triggered.connect(
+                    lambda: self._set_axis_override(_keys_snap, None))
+                axis_menu.addAction(auto_act)
+                axis_menu.addSeparator()
+                for ukey, label, member_keys in self._axis_choice_groups():
+                    if set(member_keys) == set(sel_signals):
+                        continue
+                    group_act = QAction(label, axis_menu, checkable=True)
+                    group_act.setChecked(current_keys == {ukey})
+                    group_act.setEnabled(has_sel)
+                    group_act.triggered.connect(
+                        lambda checked=False, t=ukey: self._set_axis_override(_keys_snap, t))
+                    axis_menu.addAction(group_act)
+                axis_menu.setEnabled(has_sel)
+                menu.addMenu(axis_menu)
+                all_own = bool(sel_signals) and all(self._items[k].own_axis for k in sel_signals)
+                own_act = QAction('独立轴', menu)
+                own_act.setCheckable(True)
+                own_act.setChecked(all_own)
+                own_act.setEnabled(has_sel)
+                own_act.triggered.connect(
+                    lambda checked: self._set_own_axis(_keys_snap, checked)
+                )
+                menu.addAction(own_act)
+                return True
+            if section_id == 'name_display':
+                disp_menu = self._make_menu(menu)
+                disp_menu.setTitle('Signal name display')
+                ch_act = QAction('Show channel', disp_menu, checkable=True)
+                ch_act.setChecked(self._name_show_channel)
+                ch_act.triggered.connect(self._toggle_name_channel)
+                disp_menu.addAction(ch_act)
+                msg_act = QAction('Show message', disp_menu, checkable=True)
+                msg_act.setChecked(self._name_show_message)
+                msg_act.triggered.connect(self._toggle_name_message)
+                disp_menu.addAction(msg_act)
+                menu.addMenu(disp_menu)
+                return True
+            if section_id == 'background_color':
+                bg_act = QAction('Set plot background color...', menu)
+                bg_act.triggered.connect(self._choose_plot_background_color)
+                menu.addAction(bg_act)
+                return True
+            if section_id == 'markers':
+                self._add_marker_actions(menu, time_s)
+                return True
+            return False
+
+        group_breaks = {
+            ('remove_selected', 'change_color'),
+            ('line_style', 'window_axis_mode'),
+            ('window_close', 'remove_all'),
+            ('group_selected', 'window_manage'),
+            ('window_manage', 'multi_axis'),
+            ('multi_axis', 'name_display'),
+            ('name_display', 'background_color'),
+            ('background_color', 'markers'),
+        }
+        prev_id = None
+        for section_id in self.signal_menu_order():
+            if prev_id is not None and (prev_id, section_id) in group_breaks and menu.actions():
+                menu.addSeparator()
+            if _append_section(section_id):
+                prev_id = section_id
+
+        menu.addSeparator()
+        custom_act = QAction('自定义右键菜单顺序…', menu)
+        custom_act.triggered.connect(self._customize_signal_menu_order)
+        menu.addAction(custom_act)
+        return menu
+
     def _show_signal_menu(self, selected_keys: list, global_pos,
                           time_s: float | None = None, *, window_id: int | None = None) -> None:
         """Shared signal context menu used by table and stacked plot right-click;
         *time_s*, the time under a right-click on a plot, offers a marker there."""
-        menu = self._make_menu()
-        if self._windows_mode and window_id is not None:
-            plot_windows.add_window_actions(self, menu, window_id)
-            menu.addSeparator()
-        has_sel   = bool(selected_keys)
-        has_one   = len(selected_keys) == 1
-
-        # Change color — only when exactly one signal selected
-        act_color = QAction('Change signal color...', menu)
-        if has_one:
-            act_color.triggered.connect(lambda: self._choose_color_for_key(str(selected_keys[0])))
-        act_color.setEnabled(has_one)
-        menu.addAction(act_color)
-
-        # Line style — same single-selection rule as colour
-        key_one = str(selected_keys[0]) if has_one else ''
-        current_style = (
-            self._items[key_one].line_style if key_one in self._items else None
-        )
-        style_menu = self._make_menu(menu)
-        style_menu.setTitle('Line style')
-        for name, (label, _qt_style) in LINE_STYLES.items():
-            style_act = QAction(label, style_menu, checkable=True)
-            style_act.setChecked(name == current_style)
-            if has_one:
-                style_act.triggered.connect(
-                    lambda _checked=False, k=key_one, n=name:
-                    self.set_series_line_style(k, n)
-                )
-            style_menu.addAction(style_act)
-        style_menu.setEnabled(has_one)
-        menu.addMenu(style_menu)
-        menu.addSeparator()
-
-        rm_label = ('Remove selected signals' if len(selected_keys) > 1
-                    else 'Remove selected signal')
-        rm = QAction(rm_label, menu)
-        rm.triggered.connect(self.remove_selected_series)
-        rm.setEnabled(has_sel)
-        menu.addAction(rm)
-        self._add_remove_all_action(menu)
-        menu.addSeparator()
-        grp_act = QAction('Group selected…', menu)
-        grp_act.triggered.connect(self.group_selected)
-        grp_act.setEnabled(has_sel)
-        menu.addAction(grp_act)
-        if self._multistack_mode:
-            menu.addSeparator()
-            self._add_move_to_new_stack_action(menu, selected_keys)
-        # Multi-axis: choose which axis the signals ride on
-        if self._multi_axis:
-            menu.addSeparator()
-            sel_signals = [k for k in selected_keys if k in self._items]
-            _keys_snap = list(selected_keys)
-            axis_menu = self._make_menu(menu)
-            axis_menu.setTitle('选择轴')
-            auto_act = QAction('自动（按单位）', axis_menu, checkable=True)
-            current_keys = {self._effective_key(k) for k in sel_signals}
-            auto_act.setChecked(not any(
-                self._items[k].own_axis or self._items[k].axis_override
-                for k in sel_signals))
-            auto_act.setEnabled(has_sel)
-            auto_act.triggered.connect(
-                lambda: self._set_axis_override(_keys_snap, None))
-            axis_menu.addAction(auto_act)
-            axis_menu.addSeparator()
-            for ukey, label, member_keys in self._axis_choice_groups():
-                # Not an option to stay: the group exists only through these signals.
-                if set(member_keys) == set(sel_signals):
-                    continue
-                group_act = QAction(label, axis_menu, checkable=True)
-                group_act.setChecked(current_keys == {ukey})
-                group_act.setEnabled(has_sel)
-                group_act.triggered.connect(
-                    lambda checked=False, t=ukey: self._set_axis_override(_keys_snap, t))
-                axis_menu.addAction(group_act)
-            axis_menu.setEnabled(has_sel)
-            menu.addMenu(axis_menu)
-            all_own = bool(sel_signals) and all(self._items[k].own_axis for k in sel_signals)
-            own_act = QAction('独立轴', menu)
-            own_act.setCheckable(True)
-            own_act.setChecked(all_own)
-            own_act.setEnabled(has_sel)
-            own_act.triggered.connect(
-                lambda checked: self._set_own_axis(_keys_snap, checked)
-            )
-            menu.addAction(own_act)
-        # Signal display sub-menu
-        menu.addSeparator()
-        disp_menu = self._make_menu(menu)
-        disp_menu.setTitle('Signal name display')
-        ch_act = QAction('Show channel', disp_menu, checkable=True)
-        ch_act.setChecked(self._name_show_channel)
-        ch_act.triggered.connect(self._toggle_name_channel)
-        disp_menu.addAction(ch_act)
-        msg_act = QAction('Show message', disp_menu, checkable=True)
-        msg_act.setChecked(self._name_show_message)
-        msg_act.triggered.connect(self._toggle_name_message)
-        disp_menu.addAction(msg_act)
-        menu.addMenu(disp_menu)
-        # Set plot background accessible from table right-click
-        menu.addSeparator()
-        bg_act = QAction('Set plot background color...', menu)
-        bg_act.triggered.connect(self._choose_plot_background_color)
-        menu.addAction(bg_act)
-        menu.addSeparator()
-        self._add_marker_actions(menu, time_s)
+        menu = self._build_signal_menu(selected_keys, time_s=time_s, window_id=window_id)
         menu.exec(global_pos)
 
     def _add_remove_all_action(self, menu: QMenu) -> QAction:
@@ -5474,10 +5664,15 @@ class PlotPanel(QWidget):
             return
         if btn == Qt.MouseButton.LeftButton:
             if self._windows_mode:
+                hit_plot = False
                 for index, plot in enumerate(self._stacked_plots):
                     if plot.sceneBoundingRect().contains(event.scenePos()):
                         plot_windows.activate(self, self._window_specs[index]['id'])
+                        hit_plot = True
                         break
+                if not hit_plot:
+                    return
+                plot_windows.clear_selections(self)
             self.table.blockSignals(True)
             self.table.clearSelection()
             self.table.setCurrentCell(-1, -1)
@@ -5745,6 +5940,13 @@ class PlotPanel(QWidget):
                 and applied is not None and self._header_colors() != applied):
             self._apply_panel_background()
             self._recolor_group_rows()
+
+    def apply_theme(self) -> None:
+        """Refresh panel surfaces, group rows, observation windows, and table view."""
+        self._apply_panel_background()
+        self._recolor_group_rows()
+        plot_windows.apply_theme(self)
+        self.tabular.refresh_theme()
 
     def _apply_panel_background(self) -> None:
         bg = self._background_color

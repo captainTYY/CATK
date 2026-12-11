@@ -8,7 +8,7 @@
 from pathlib import Path
 import time
 
-from PySide6.QtCore import Qt, Signal, QDir, QMimeData, QProcess, QThread, QTimer, QUrl
+from PySide6.QtCore import Qt, Signal, QDir, QEvent, QMimeData, QProcess, QThread, QTimer, QUrl
 from PySide6.QtGui import QShortcut, QKeySequence, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFileSystemModel, QHBoxLayout,
@@ -68,7 +68,7 @@ class LogExplorer(QWidget):
         self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tree.setToolTip('右键：打开文件夹、复制、粘贴、压缩 / 解压 ZIP；支持 Ctrl+C / Ctrl+V')
+        self.tree.setToolTip('右键：打开文件夹、复制、粘贴、压缩 / 解压 ZIP、删除；支持 Ctrl+C / Ctrl+V / Delete')
         for column in range(1, 4):
             self.tree.hideColumn(column)
         self.tree.setSortingEnabled(True)
@@ -85,6 +85,7 @@ class LogExplorer(QWidget):
             shortcut = QShortcut(QKeySequence(sequence), self.tree)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(action)
+        self.tree.installEventFilter(self)
         self.tree.setVisible(False)
         folder = QPushButton('Open folder…')
         folder.clicked.connect(self.choose_root)
@@ -244,12 +245,31 @@ class LogExplorer(QWidget):
             extract_action.triggered.connect(lambda: self._extract_zip(path))
         menu.addSeparator()
         delete_action = menu.addAction('删除（移入回收站）')
+        delete_action.setShortcut(QKeySequence(Qt.Key.Key_Delete))
         delete_action.setEnabled(not busy and bool(selected)
                                  and (not self.root_path
                                       or all(p != Path(self.root_path).resolve()
                                              for p in selected)))
         delete_action.triggered.connect(lambda: self._delete_selection(selected))
         return menu
+
+    def eventFilter(self, watched, event):
+        if (watched is self.tree and event.type() == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_Delete
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            self._delete_current_selection()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _delete_current_selection(self):
+        if self._file_job is not None:
+            return
+        selected = self._selected_paths()
+        if not selected:
+            return
+        if self.root_path and any(p == Path(self.root_path).resolve() for p in selected):
+            return
+        self._delete_selection(selected)
 
     def _open_in_explorer(self, path):
         path = Path(path)

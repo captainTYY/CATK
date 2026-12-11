@@ -8,21 +8,23 @@
 from copy import deepcopy
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QRectF, QMimeData, QPoint, QPointF, QTimer
-from PySide6.QtGui import QActionGroup, QColor, QBrush, QDrag, QPainter, QPen
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QTreeWidget, QTreeWidgetItem,
+from PySide6.QtCore import Qt, QRect, QRectF, QMimeData, QPoint, QPointF, QSize, QTimer
+from PySide6.QtGui import QActionGroup, QColor, QBrush, QDrag, QKeySequence, QPainter, QPen
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QTreeWidget, QTreeWidgetItem,
                               QGraphicsProxyWidget, QGraphicsWidget, QMenu, QInputDialog,
-                              QAbstractItemView, QHeaderView, QSizePolicy)
+                              QAbstractItemView, QHeaderView, QSizePolicy, QFrame, QRubberBand)
 
 from gui.signal_tree import SignalTreeWidget
 from gui.edge_tab import EdgeTab
 from gui.time_axis import TimePan
-from gui import observation_style
+from gui import observation_style, ui_style
 
 
 MIN_WINDOW_HEIGHT = 120  # Default for automatically sized rows.
+TIGHT_PADDING = 6  # Under the last signal row of a window add_window() tightens.
 QT_MAX_WIDGET_HEIGHT = 16777215
 RULER_HEIGHT = 30
+WINDOW_MIME_TYPE = 'application/x-osvanta-window-id'
 
 
 class TimelineRuler(QWidget):
@@ -124,6 +126,43 @@ class HeightGrip(EdgeTab):
         from gui.plot_widget import _cursor_color_on
         return QColor(_cursor_color_on(self.panel.background_color()))
 
+    def paintEvent(self, event):
+        active = self.underMouse() or self._dragging
+        y = round(self._line_offset if self._line_offset is not None else self.height() // 2)
+        split_x = max(0, min(self.width(), self.panel.window_list_grip.column_width()))
+        painter = QPainter(self)
+
+        def _draw_segment(x0: int, x1: int, color: QColor, show_dashes: bool = True):
+            if x1 <= x0:
+                return
+            painter.setPen(QPen(color, 2 if active else 1))
+            painter.drawLine(x0, y, x1 - 1, y)
+            if show_dashes and x1 - x0 >= 60:
+                grip_pen = QPen(color, 3)
+                grip_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                painter.setPen(grip_pen)
+                centre = (x0 + x1) // 2
+                for start, stop in ((centre - 26, centre - 18), (centre - 4, centre + 4),
+                                    (centre + 18, centre + 26)):
+                    painter.drawLine(start, y, stop, y)
+
+        if active:
+            highlight = self._divider_color(True)
+            _draw_segment(0, self.width(), highlight, show_dashes=False)
+            for x0, x1 in ((0, split_x), (split_x, self.width())):
+                if x1 - x0 >= 60:
+                    grip_pen = QPen(highlight, 3)
+                    grip_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                    painter.setPen(grip_pen)
+                    centre = (x0 + x1) // 2
+                    for start, stop in ((centre - 26, centre - 18), (centre - 4, centre + 4),
+                                        (centre + 18, centre + 26)):
+                        painter.drawLine(start, y, stop, y)
+        else:
+            # Left segment overlays the themed legend; right segment overlays the plot.
+            _draw_segment(0, split_x, QColor(ui_style.tokens().divider_legend))
+            _draw_segment(split_x, self.width(), self._divider_color(False))
+
     def begin_resize(self):
         self.panel._push_undo()
         self.heights = list(self.panel._window_heights)
@@ -165,7 +204,7 @@ class ListWidthGrip(EdgeTab):
     def _divider_color(self, active: bool) -> QColor:
         if active:
             return super()._divider_color(active)
-        return QColor('#94a3b8')
+        return QColor(ui_style.tokens().list_grip)
 
     def column_width(self, width=None):
         available = self.parentWidget().width()
@@ -180,6 +219,8 @@ class ListWidthGrip(EdgeTab):
         self.preferred_width = self.column_width(self._start_width + round(delta))
         arrange(self.panel)
         refresh_values(self.panel)
+        for grip in self.panel._window_grips:
+            grip.update()
 
     def auto_fit(self):
         cursors = ((1, self.panel._cursor1_enabled), (2, self.panel._cursor2_enabled))
@@ -191,11 +232,87 @@ class ListWidthGrip(EdgeTab):
                 name_width = max(name_width, fm.horizontalAdvance(item.text(0)))
                 for column in needed:
                     needed[column] = max(needed[column], fm.horizontalAdvance(item.text(column)) + 16)
-        signal_width = (name_width + 64) if name_width else _SIGNAL_NAME_FLOOR
+        signal_width = (name_width + 64 + WindowDragHandle.WIDTH) if name_width else _SIGNAL_NAME_FLOOR
         target = max(self.MIN_WIDTH, signal_width + sum(needed.values()) + 8)
         self.preferred_width = self.column_width(target)
         arrange(self.panel)
         refresh_values(self.panel)
+        for grip in self.panel._window_grips:
+            grip.update()
+
+
+class WindowDragHandle(QWidget):
+    """Left-edge grip on each window list: shows active window & drags to reorder."""
+
+    WIDTH = 5
+
+    def __init__(self, tree: 'WindowSignals'):
+        super().__init__(tree)
+        self.tree = tree
+        self._drag_start: QPoint | None = None
+        self._hovered = False
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip('按住上下拖动调整窗口顺序；点击设为当前目标窗口')
+
+    def is_active_window(self) -> bool:
+        return self.tree.panel._window_active_id == self.tree.window['id']
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        t = ui_style.tokens()
+        painter = QPainter(self)
+        rect = self.rect()
+        painter.fillRect(rect, QColor(t.drag_handle_bg))
+        active = self.is_active_window()
+        multi = len(self.tree.panel._window_specs) > 1
+        if self._hovered:
+            painter.fillRect(rect, QColor(t.drag_handle_hover_active if active else t.drag_handle_hover))
+            dot_color = QColor(t.drag_handle_dot_active if active else t.drag_handle_dot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(dot_color)
+            cx = self.width() // 2
+            cy = self.height() // 2
+            for dy in (-5, 0, 5):
+                painter.drawEllipse(QPoint(cx, cy + dy), 1, 1)
+        elif multi:
+            painter.fillRect(QRect(0, 0, 2, self.height()),
+                             QColor(t.drag_handle_dot_active if active else t.drag_handle_multi_idle))
+        else:
+            painter.fillRect(QRect(0, 0, 1, self.height()), QColor(t.drag_handle_idle))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = event.position().toPoint()
+            activate(self.tree.panel, self.tree.window['id'])
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._drag_start is not None
+                and (event.buttons() & Qt.MouseButton.LeftButton)
+                and (event.position().toPoint() - self._drag_start).manhattanLength() >= QApplication.startDragDistance()):
+            self._drag_start = None
+            mime = QMimeData()
+            mime.setData(WINDOW_MIME_TYPE, str(self.tree.window['id']).encode('utf-8'))
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            drag.exec(Qt.DropAction.MoveAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_start = None
+        super().mouseReleaseEvent(event)
 
 
 class WindowSignals(QTreeWidget):
@@ -204,7 +321,7 @@ class WindowSignals(QTreeWidget):
         self.panel, self.window = panel, window
         self.setColumnCount(3)
         self.setHeaderLabels(['信号', 'C1', 'C2'])
-        self.setToolTip('按住信号名称拖到另一窗口的列表或绘图区，可移动信号；Ctrl/Shift 多选后可一起拖动。Ctrl+Z 撤销。右键管理窗口及调整信号样式。')
+        self.setToolTip('拖动信号可调整顺序或移到其他窗口；Ctrl/Shift 或空白区拖框可多选；Delete 移除所选信号；右键菜单可自定义。')
         self.header().setStretchLastSection(False)
         self.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in (1, 2):
@@ -221,10 +338,99 @@ class WindowSignals(QTreeWidget):
         self.itemSelectionChanged.connect(self.select)
         self.itemChanged.connect(self.changed)
         self.rows = {}
+        self._drag_handle = WindowDragHandle(self)
+        self._rubber_band = QRubberBand(QRubberBand.Shape.Rectangle, self.viewport())
+        self._rubber_origin: QPoint | None = None
+        self._rubber_base_keys: set[str] = set()
+        drop_qss = f'background: {ui_style.tokens().drop_line}; border: none;'
+        self._drop_line = QFrame(self.viewport())
+        self._drop_line.setFixedHeight(2)
+        self._drop_line.setStyleSheet(drop_qss)
+        self._drop_line.hide()
+        self._window_drop_line = QFrame(self)
+        self._window_drop_line.setFixedHeight(3)
+        self._window_drop_line.setStyleSheet(drop_qss)
+        self._window_drop_line.hide()
+
+    def _position_drag_handle(self):
+        m = self.viewportMargins()
+        self._drag_handle.setGeometry(0, m.top(), WindowDragHandle.WIDTH, max(0, self.height() - m.top()))
+        self._drag_handle.raise_()
+
+    def updateGeometries(self):
+        super().updateGeometries()
+        m = self.viewportMargins()
+        if m.left() != WindowDragHandle.WIDTH:
+            self.setViewportMargins(WindowDragHandle.WIDTH, m.top(), m.right(), m.bottom())
+        self._position_drag_handle()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_drag_handle()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Delete and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if selected_keys(self.panel):
+                self.panel.remove_selected_series()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        if event.button() == Qt.MouseButton.LeftButton and self.itemAt(pos) is None:
+            self._rubber_origin = pos
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self._rubber_base_keys = {str(item.data(0, Qt.ItemDataRole.UserRole)) for item in self.selectedItems()}
+            else:
+                self._rubber_base_keys = set()
+                clear_selections(self.panel)
+            self._rubber_band.setGeometry(QRect(pos, QSize()))
+            self._rubber_band.show()
+            activate(self.panel, self.window['id'])
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._rubber_origin is not None:
+            rect = QRect(self._rubber_origin, event.position().toPoint()).normalized()
+            self._rubber_band.setGeometry(rect)
+            was_blocked = self.blockSignals(True)
+            try:
+                for row in range(self.topLevelItemCount()):
+                    item = self.topLevelItem(row)
+                    key = str(item.data(0, Qt.ItemDataRole.UserRole))
+                    hit = self.visualItemRect(item).intersects(rect) or key in self._rubber_base_keys
+                    item.setSelected(hit)
+            finally:
+                self.blockSignals(was_blocked)
+            self.select()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._rubber_origin is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._rubber_origin = None
+            self._rubber_base_keys = set()
+            self._rubber_band.hide()
+            self.select()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def select(self):
+        if not (QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier):
+            clear_selections(self.panel, except_window_id=self.window['id'])
         self.panel._window_active_id = self.window['id']
-        self.panel._restore_selection([item.data(0, Qt.ItemDataRole.UserRole) for item in self.selectedItems()])
+        keys = selected_keys(self.panel)
+        self.panel.table.blockSignals(True)
+        try:
+            self.panel._restore_selection(keys)
+        finally:
+            self.panel.table.blockSignals(False)
+        self.panel._refresh_highlight()
         activate(self.panel, self.window['id'])
 
     def changed(self, item, column):
@@ -249,9 +455,15 @@ class WindowSignals(QTreeWidget):
         if item is None:
             QTimer.singleShot(0, panel, lambda: show_window_menu(panel, window_id, global_position))
             return
-        item.setSelected(True)
+        if not item.isSelected():
+            clear_selections(panel)
+            was_blocked = self.blockSignals(True)
+            try:
+                item.setSelected(True)
+            finally:
+                self.blockSignals(was_blocked)
         self.select()
-        keys = panel.selected_keys()
+        keys = selected_keys(panel)
         key = item.data(0, Qt.ItemDataRole.UserRole)
         if panel._items[key].unavailable_reason:
             def open_menu():
@@ -268,49 +480,146 @@ class WindowSignals(QTreeWidget):
             keys, global_position, window_id=window_id))
 
     def startDrag(self, actions):
-        mime = QMimeData()
-        keys = [str(item.data(0, Qt.ItemDataRole.UserRole)) for item in self.selectedItems()]
+        keys = selected_keys(self.panel) or [str(item.data(0, Qt.ItemDataRole.UserRole)) for item in self.selectedItems()]
         if not keys:
             return
+        mime = QMimeData()
         mime.setData(SignalTreeWidget.MIME_TYPE, '\n'.join(keys).encode('utf-8'))
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.MoveAction)
 
+    def _drop_index_at(self, pos: QPoint) -> tuple[int, int]:
+        count = self.topLevelItemCount()
+        if count == 0:
+            return 0, 0
+        for row in range(count):
+            rect = self.visualItemRect(self.topLevelItem(row))
+            if pos.y() < rect.center().y():
+                return row, max(0, rect.top())
+        last_rect = self.visualItemRect(self.topLevelItem(count - 1))
+        return count, max(0, min(self.viewport().height() - 2, last_rect.bottom() + 1))
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat(SignalTreeWidget.MIME_TYPE):
+        mime = event.mimeData()
+        if mime.hasFormat(SignalTreeWidget.MIME_TYPE) or mime.hasFormat(WINDOW_MIME_TYPE):
             event.acceptProposedAction()
 
     def dragMoveEvent(self, event):
-        self.dragEnterEvent(event)
+        mime = event.mimeData()
+        pos = event.position().toPoint()
+        if mime.hasFormat(WINDOW_MIME_TYPE):
+            self._drop_line.hide()
+            after = pos.y() >= self.height() // 2
+            y = max(0, self.height() - 3) if after else 0
+            self._window_drop_line.setGeometry(0, y, self.width(), 3)
+            self._window_drop_line.raise_()
+            self._window_drop_line.show()
+            event.acceptProposedAction()
+            return
+        if mime.hasFormat(SignalTreeWidget.MIME_TYPE):
+            self._window_drop_line.hide()
+            vp_pos = self.viewport().mapFrom(self, pos)
+            _slot, line_y = self._drop_index_at(vp_pos)
+            self._drop_line.setGeometry(0, line_y, self.viewport().width(), 2)
+            self._drop_line.raise_()
+            self._drop_line.show()
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._drop_line.hide()
+        self._window_drop_line.hide()
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
-        if not event.mimeData().hasFormat(SignalTreeWidget.MIME_TYPE):
+        self._drop_line.hide()
+        self._window_drop_line.hide()
+        mime = event.mimeData()
+        pos = event.position().toPoint()
+        if mime.hasFormat(WINDOW_MIME_TYPE):
+            try:
+                source_id = int(bytes(mime.data(WINDOW_MIME_TYPE)).decode('utf-8').strip())
+            except ValueError:
+                event.ignore()
+                return
+            after = pos.y() >= self.height() // 2
+            if queue_window_reorder(self.panel, source_id, self.window['id'], after=after):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        if not mime.hasFormat(SignalTreeWidget.MIME_TYPE):
             event.ignore()
             return
-        keys = self.panel._decode_signal_mime(event.mimeData(), SignalTreeWidget.MIME_TYPE)
-        if queue_drop(self.panel, keys, self.window['id']):
+        keys = self.panel._decode_signal_mime(mime, SignalTreeWidget.MIME_TYPE)
+        vp_pos = self.viewport().mapFrom(self, pos)
+        insert_index, _ = self._drop_index_at(vp_pos)
+        if queue_drop(self.panel, keys, self.window['id'], insert_index=insert_index):
             event.acceptProposedAction()
         else:
             event.ignore()
 
 
-def move_signals_to_window(panel, keys, target):
-    """Move existing signal objects together, in one redraw and undo step."""
+def selected_keys(panel) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for spec in panel._window_specs:
+        pair = panel._window_widgets.get(spec['id'])
+        if not pair:
+            continue
+        tree = pair[1]
+        for row in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(row)
+            if item.isSelected():
+                key = str(item.data(0, Qt.ItemDataRole.UserRole))
+                if key and key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+    return keys
+
+
+def clear_selections(panel, *, except_window_id: int | None = None) -> None:
+    for wid, (_widget, tree) in panel._window_widgets.items():
+        if except_window_id is not None and wid == except_window_id:
+            continue
+        was_blocked = tree.blockSignals(True)
+        try:
+            tree.clearSelection()
+        finally:
+            tree.blockSignals(was_blocked)
+
+
+def move_signals_to_window(panel, keys, target, insert_index: int | None = None):
+    """Move or reorder signal objects together in one redraw and undo step."""
     if not panel._windows_mode or target not in {window['id'] for window in panel._window_specs}:
         return False
-    moving = [key for key in dict.fromkeys(keys) if key in panel._items and panel._items[key].window_id != target]
+    moving = [key for key in dict.fromkeys(keys) if key in panel._items]
     if not moving:
         return False
+    moving_set = set(moving)
+    target_existing = [k for k, item in panel._items.items() if item.window_id == target]
+    if insert_index is None:
+        if all(panel._items[k].window_id == target for k in moving):
+            return False
+        new_target_order = [k for k in target_existing if k not in moving_set] + moving
+    else:
+        before_in_target = [k for k in target_existing[:insert_index] if k not in moving_set]
+        after_in_target = [k for k in target_existing[insert_index:] if k not in moving_set]
+        new_target_order = before_in_target + moving + after_in_target
+        if all(panel._items[k].window_id == target for k in moving) and new_target_order == target_existing:
+            return False
     panel._push_undo()
     for key in moving:
         panel._items[key].window_id = target
+    other_keys = [k for k in panel._items if k not in moving_set and panel._items[k].window_id != target]
+    rebuilt_order = other_keys + new_target_order
+    panel._items = {k: panel._items[k] for k in rebuilt_order}
     activate(panel, target)
     panel.redraw()
     return True
 
 
-def queue_drop(panel, keys, target):
+def queue_drop(panel, keys, target, insert_index: int | None = None):
     """Finish the Qt drop before rebuilding the proxy that owns its source."""
     keys = tuple(dict.fromkeys(key for key in keys if key))
     if not keys or not panel._windows_mode or target not in {window['id'] for window in panel._window_specs}:
@@ -324,9 +633,54 @@ def queue_drop(panel, keys, target):
         existing = [key for key in keys if key in panel._items]
         new = [key for key in keys if key not in panel._items]
         activate(panel, target)
-        move_signals_to_window(panel, existing, target)
+        move_signals_to_window(panel, existing, target, insert_index=insert_index)
         if new:
             panel.signalDropped.emit(new)
+    QTimer.singleShot(0, panel, apply)
+    return True
+
+
+def reorder_window(panel, source_id: int, target_index: int) -> bool:
+    specs = panel._window_specs
+    source_index = next((i for i, w in enumerate(specs) if w['id'] == source_id), None)
+    if source_index is None:
+        return False
+    target_index = max(0, min(len(specs) - 1, target_index))
+    if source_index == target_index:
+        return False
+    panel._push_undo()
+    spec = specs.pop(source_index)
+    specs.insert(target_index, spec)
+    activate(panel, source_id)
+    panel.redraw()
+    return True
+
+
+def queue_window_reorder(panel, source_id: int, target_id: int, *, after: bool = False) -> bool:
+    if not panel._windows_mode or source_id == target_id:
+        return False
+    specs = panel._window_specs
+    source_index = next((i for i, w in enumerate(specs) if w['id'] == source_id), None)
+    target_index = next((i for i, w in enumerate(specs) if w['id'] == target_id), None)
+    if source_index is None or target_index is None:
+        return False
+    dest = target_index + (1 if after else 0)
+    if source_index < dest:
+        dest -= 1
+    if dest == source_index:
+        return False
+    revision = panel._rebuild_seq
+    def apply():
+        if panel._rebuild_seq != revision or not panel._windows_mode:
+            return
+        cur_src = next((i for i, w in enumerate(panel._window_specs) if w['id'] == source_id), None)
+        cur_tgt = next((i for i, w in enumerate(panel._window_specs) if w['id'] == target_id), None)
+        if cur_src is None or cur_tgt is None:
+            return
+        final_dest = cur_tgt + (1 if after else 0)
+        if cur_src < final_dest:
+            final_dest -= 1
+        reorder_window(panel, source_id, final_dest)
     QTimer.singleShot(0, panel, apply)
     return True
 
@@ -362,14 +716,65 @@ def ensure(panel):
 
 def activate(panel, window_id):
     panel._window_active_id = window_id
+    for _widget, tree in panel._window_widgets.values():
+        handle = getattr(tree, '_drag_handle', None)
+        if handle is not None:
+            handle.update()
+
+
+def tight_height(panel, window):
+    """The window's signal count and the height that ends just under its last row."""
+    tree = panel._window_widgets.get(window['id'], (None, None))[1]
+    rows = sum(1 for item in panel._items.values() if item.window_id == window['id'])
+    header_h = (tree.header().height()
+                if tree is not None and not tree.isHeaderHidden()
+                else (28 if len(panel._window_specs) == 1 else 0))
+    row_h = (tree.sizeHintForRow(0)
+             if tree is not None and tree.sizeHintForRow(0) > 0
+             else 24)
+    return rows, header_h + rows * row_h + TIGHT_PADDING
+
+
+def reveal(panel, window_id):
+    """Scroll to a window that does not fit whole above the ruler."""
+    def scroll():
+        index = next((i for i, window in enumerate(panel._window_specs) if window['id'] == window_id), None)
+        if index is None:
+            return
+        bar = panel._stacked_scroll.verticalScrollBar()
+        bottom = sum(panel._window_heights[:index + 1])
+        if bottom > bar.value() + panel._stacked_scroll.viewport().height() - RULER_HEIGHT:
+            bar.setValue(bar.maximum())
+    # The scroll range grows with the relaid out rows, on the next event loop pass.
+    QTimer.singleShot(0, panel, scroll)
 
 
 def add_window(panel):
     panel._push_undo()
     identifier = max([window['id'] for window in panel._window_specs], default=-1) + 1
-    panel._window_specs.append(dict(id=identifier, name=f'窗口 {identifier+1}', axis_mode='shared', height=220))
+    new_height = 220
+    if panel._window_specs:
+        prev = panel._window_specs[-1]
+        rows, tight = tight_height(panel, prev)
+        if rows:
+            available = panel._stacked_scroll.viewport().height() - RULER_HEIGHT
+            if len(panel._window_heights) == len(panel._window_specs) and len(panel._window_specs) > 1:
+                for spec, actual_h in zip(panel._window_specs[:-1], panel._window_heights[:-1]):
+                    spec['height'] = actual_h
+            earlier = (sum(panel._window_heights[:-1])
+                       if len(panel._window_heights) == len(panel._window_specs)
+                       else sum(w['height'] for w in panel._window_specs[:-1]))
+            # Manual whether or not the user had dragged this window. A window the
+            # user dragged is otherwise left as tall as all the spare space, and
+            # arrange() would raise any window back to MIN_WINDOW_HEIGHT.
+            prev['height'] = tight
+            prev['height_is_manual'] = True
+            if available - earlier - tight >= MIN_WINDOW_HEIGHT:
+                new_height = available - earlier - tight
+    panel._window_specs.append(dict(id=identifier, name=f'窗口 {identifier+1}', axis_mode='shared', height=new_height))
     panel._window_active_id = identifier
     panel._rebuild_curves(preserve_selection=True)
+    reveal(panel, identifier)
 
 
 def close_window(panel, window):
@@ -431,18 +836,30 @@ def add_axis_mode_menu(panel, menu, window_id):
             change_axis_mode(panel, target, value))
 
 
-def add_window_actions(panel, menu, window_id):
+def add_window_axis_action(panel, menu, window_id):
+    add_axis_mode_menu(panel, menu, window_id)
+
+
+def add_window_close_action(panel, menu, window_id):
     window = next((spec for spec in panel._window_specs if spec['id'] == window_id), None)
     if not panel._windows_mode or window is None:
         return
-    name = menu.addAction(window['name'])
-    name.setEnabled(False)
-    menu.addSeparator()
+    close = menu.addAction('关闭此窗口及其曲线')
+    close.triggered.connect(lambda: QTimer.singleShot(0, panel, lambda: close_window(panel, window)))
+
+
+def add_window_manage_actions(panel, menu, window_id, *, include_title: bool = False):
+    window = next((spec for spec in panel._window_specs if spec['id'] == window_id), None)
+    if not panel._windows_mode or window is None:
+        return
+    if include_title:
+        name = menu.addAction(window['name'])
+        name.setEnabled(False)
+        menu.addSeparator()
     target = menu.addAction('设为添加信号的目标窗口')
     target.setCheckable(True)
     target.setChecked(window_id == panel._window_active_id)
     target.triggered.connect(lambda: activate(panel, window_id))
-    add_axis_mode_menu(panel, menu, window_id)
 
     def rename():
         name, ok = QInputDialog.getText(panel, '窗口名称', '名称', text=window['name'])
@@ -456,9 +873,19 @@ def add_window_actions(panel, menu, window_id):
         action.setEnabled(0 <= index + direction < len(panel._window_specs))
         action.triggered.connect(
             lambda _checked=False, step=direction:
-            QTimer.singleShot(0, panel, lambda: move_window(panel, window, step)))
-    close = menu.addAction('关闭此窗口及其曲线')
-    close.triggered.connect(lambda: QTimer.singleShot(0, panel, lambda: close_window(panel, window)))
+            QTimer.singleShot(0, panel, lambda s=step: move_window(panel, window, s)))
+
+
+def add_window_actions(panel, menu, window_id):
+    window = next((spec for spec in panel._window_specs if spec['id'] == window_id), None)
+    if not panel._windows_mode or window is None:
+        return
+    name = menu.addAction(window['name'])
+    name.setEnabled(False)
+    menu.addSeparator()
+    add_window_manage_actions(panel, menu, window_id, include_title=False)
+    add_window_axis_action(panel, menu, window_id)
+    add_window_close_action(panel, menu, window_id)
 
 
 def show_window_menu(panel, window_id, global_position):
@@ -473,7 +900,7 @@ def show_window_menu(panel, window_id, global_position):
 def make_list(panel, window, keys, row, last=False):
     widget = QWidget()
     widget.setObjectName('observationLegend')
-    widget.setStyleSheet(observation_style.LEGEND)
+    widget.setStyleSheet(observation_style.legend_qss())
     layout = QVBoxLayout(widget)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
@@ -493,8 +920,9 @@ def make_list(panel, window, keys, row, last=False):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(0, Qt.CheckState.Checked if plotted.visible else Qt.CheckState.Unchecked)
         muted = bool(plotted.unavailable_reason or not plotted.visible)
-        item.setForeground(0, QBrush(QColor(observation_style.MUTED if muted else observation_style.TEXT)))
-        item.setIcon(0, observation_style.swatch(observation_style.MUTED if muted else plotted.color,
+        fg = observation_style.muted_color() if muted else observation_style.text_color()
+        item.setForeground(0, QBrush(QColor(fg)))
+        item.setIcon(0, observation_style.swatch(observation_style.muted_color() if muted else plotted.color,
                                                plotted.line_style))
         for column in (1, 2):
             item.setTextAlignment(column, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -774,8 +1202,9 @@ def refresh_signal_style(panel, key):
     blocked = tree.blockSignals(True)
     try:
         muted = bool(plotted.unavailable_reason or not plotted.visible)
-        item.setForeground(0, QBrush(QColor(observation_style.MUTED if muted else observation_style.TEXT)))
-        item.setIcon(0, observation_style.swatch(observation_style.MUTED if muted else plotted.color,
+        fg = observation_style.muted_color() if muted else observation_style.text_color()
+        item.setForeground(0, QBrush(QColor(fg)))
+        item.setIcon(0, observation_style.swatch(observation_style.muted_color() if muted else plotted.color,
                                                plotted.line_style))
     finally:
         tree.blockSignals(blocked)
@@ -784,6 +1213,39 @@ def refresh_signal_style(panel, key):
         plotted.axis.setLabel(plotted.series.unit or '', color=plotted.color)
         plotted.axis.setTextPen(pg.mkPen(plotted.color))
         plotted.axis.setPen(pg.mkPen(plotted.color))
+
+
+def apply_theme(panel) -> None:
+    """Re-style all existing observation window legends, handles, and grips."""
+    legend_qss = observation_style.legend_qss()
+    drop_qss = f'background: {ui_style.tokens().drop_line}; border: none;'
+    text_fg = observation_style.text_color()
+    muted_fg = observation_style.muted_color()
+    for widget, tree in list(getattr(panel, '_window_widgets', {}).values()):
+        widget.setStyleSheet(legend_qss)
+        tree._drop_line.setStyleSheet(drop_qss)
+        tree._window_drop_line.setStyleSheet(drop_qss)
+        tree._drag_handle.update()
+        blocked = tree.blockSignals(True)
+        try:
+            for key, item in tree.rows.items():
+                plotted = panel._items.get(key)
+                if plotted is None:
+                    continue
+                muted = bool(plotted.unavailable_reason or not plotted.visible)
+                item.setForeground(0, QBrush(QColor(muted_fg if muted else text_fg)))
+                item.setIcon(0, observation_style.swatch(muted_fg if muted else plotted.color,
+                                                         plotted.line_style))
+        finally:
+            tree.blockSignals(blocked)
+        proxy = widget.graphicsProxyWidget()
+        if proxy is not None:
+            proxy.update()
+    for grip in getattr(panel, '_window_grips', ()):
+        grip.update()
+    grip = getattr(panel, 'window_list_grip', None)
+    if grip is not None:
+        grip.update()
 
 
 def snapshot(panel):

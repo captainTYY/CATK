@@ -71,6 +71,11 @@ DRAWINGS: dict[str, str] = {
     # For the top row's Decode: square bus pulses that become a smooth signal,
     # drawn heavier to stand beside its bold text.
     'decode': '<path stroke-width="2.3" d="M2 16h2.5V8H7.5v8H10c1.8 0 2.4-8 5-8s3.2 8 5 8h2"/>',
+    # Theme toggle icons (moon for dark mode, sun for light mode).
+    'theme_moon': '<path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/>',
+    'theme_sun': ('<circle cx="12" cy="12" r="4"/>'
+                  '<path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6'
+                  'M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>'),
 }
 
 

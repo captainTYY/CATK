@@ -554,3 +554,65 @@ def test_log_tree_expand_and_collapse_all(qapp, tmp_path, monkeypatch):
         _stop_file_system_watch(explorer)
         window.close()
         qapp.processEvents()
+
+
+def test_delete_shortcut_routes_by_focus_between_log_explorer_and_plot(qapp, tmp_path, monkeypatch):
+    import time
+    import numpy as np
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from core.signal_store import SignalSeries
+    from gui.main_window import MainWindow
+
+    monkeypatch.setattr(QMessageBox, 'warning', Mock())
+    root = tmp_path / 'logs'
+    root.mkdir()
+    target = root / 'Trigger.csv'
+    target.write_text('Timestamps [s],X\n0,10\n', encoding='utf-8')
+
+    window = MainWindow('Delete routing test', 'test')
+    explorer = window.log_explorer
+    try:
+        window.resize(1200, 700)
+        window.show()
+        explorer.set_root(str(root))
+        index = explorer.model.index(str(target))
+        deadline = time.monotonic() + 5
+        while not index.isValid() or explorer.tree.visualRect(index).isEmpty():
+            assert time.monotonic() < deadline
+            qapp.processEvents()
+            QTest.qWait(20)
+            index = explorer.model.index(str(target))
+
+        menu = explorer._context_menu(target)
+        delete_act = next(a for a in menu.actions() if a.text().startswith('删除'))
+        assert delete_act.shortcut().toString() == 'Del'
+
+        sig = SignalSeries(channel=1, message_name='M', message_id=1, signal_name='KeepMe',
+                           unit='', timestamps=np.array([0.0, 1.0]), values=np.array([1.0, 2.0]))
+        window.plot_panel.add_series(sig.key, sig)
+        window.plot_panel._restore_selection([sig.key])
+        assert window.plot_panel.plotted_keys() == [sig.key]
+
+        deleted = []
+        monkeypatch.setattr(explorer, '_delete_selection', lambda paths: deleted.extend(paths))
+        explorer.tree.setCurrentIndex(index)
+        window.activateWindow()
+        explorer.tree.setFocus()
+        qapp.processEvents()
+
+        # Firing MainWindow's Delete handler while LogExplorer has focus must delete the file, NOT the plotted curve.
+        window._shortcut_delete()
+        assert deleted == [target]
+        assert window.plot_panel.plotted_keys() == [sig.key]
+
+        # Direct Delete key in LogExplorer also routes to _delete_selection.
+        deleted.clear()
+        QTest.keyClick(explorer.tree, Qt.Key.Key_Delete)
+        qapp.processEvents()
+        assert deleted == [target]
+        assert window.plot_panel.plotted_keys() == [sig.key]
+    finally:
+        _stop_file_system_watch(explorer)
+        window.close()
+        qapp.processEvents()
