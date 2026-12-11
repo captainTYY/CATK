@@ -300,3 +300,65 @@ def test_non_cloud_and_out_of_range_tags_and_custom_time_column_rejected(tmp_pat
     config['time_column'] = 'CustomTime'
     with pytest.raises(ValueError, match='Missing timestamp column: CustomTime'):
         convert_csv(good_csv, config, tmp_path / 'out.blf')
+
+
+def whole_vehicle_export(tmp_path, rows):
+    """An export of every signal: a reporting-cycle band row, then headers without a period."""
+    path = tmp_path / 'whole_vehicle.csv'
+    with path.open('w', encoding='gb18030', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['', '', '', '\tReporting Cycle：200ms\t', '', '\tReporting Cycle：1000ms\t'])
+        writer.writerow(['\tCollection Time\t', 'Arrive Time', 'Data Type', '\tPosition(00728)\t',
+                         '\tUnknownSignal(00728)\t', '\tReset(00728)\t'])
+        for index, values in enumerate(rows):
+            writer.writerow([f'\t2026/11/29 21:21:{index:02d}.438\t', '\t2026/11/29 21:21:06.438\t', '0'] + values)
+    return path
+
+
+def test_whole_vehicle_export_with_a_band_row_and_no_period_in_the_header_is_converted(tmp_path, monkeypatch):
+    monkeypatch.setenv('OSVANTA_DATA_DIR', str(tmp_path / 'cache'))
+    dbc = database(tmp_path)
+    path = whole_vehicle_export(tmp_path, [['20', '7', '1'], ['', '', ''], ['30', '', '2']])
+    assert is_cloud_csv(path) is True
+    _, headers, groups = columns(path)
+    assert headers[:3] == ['Collection Time', 'Arrive Time', 'Data Type']
+    assert groups == {('28', 7): {'Position': 3, 'UnknownSignal': 4, 'Reset': 5}}
+    output = convert_csv(path, settings(dbc))
+    assert read_metadata(output)[0]['frame_count'] == 2
+    store = load(output)
+    try:
+        position = store.get_series('LIN2::matrix::Position')
+        np.testing.assert_array_equal(position.values, [20, 30])
+        np.testing.assert_allclose(position.timestamps, [0, 2], atol=1e-6)
+        assert store.cloud_manifest['unmatched'] == [{'network': '28', 'frame_id': 7, 'signals': ['UnknownSignal']}]
+    finally:
+        store.close()
+
+
+def test_row_numbers_count_the_band_row(tmp_path):
+    path = whole_vehicle_export(tmp_path, [['many', '7', '1']])
+    with pytest.raises(ValueError, match='CSV row 3, network 28, frame 0x7: Unrecognised value: many'):
+        convert_csv(path, settings(database(tmp_path)))
+
+
+def test_a_real_duplicate_is_still_rejected_whichever_row_the_header_is_on(tmp_path):
+    path = tmp_path / 'duplicated.csv'
+    duplicates = [(['Collection Time', 'Position(00728)', 'Position(null-007-28)', 'Reset(00728)'], 'Duplicate cloud signal: Position'),
+                  (['Collection Time', 'Position(00728)', 'Position(00728)', 'Reset(00728)'], 'CSV has duplicate column headers')]
+    for band_row in (True, False):
+        for header, message in duplicates:
+            with path.open('w', encoding='utf-8-sig', newline='') as f:
+                writer = csv.writer(f)
+                if band_row:
+                    writer.writerow(['', '', '\tReporting Cycle：1000ms\t', ''])
+                writer.writerow(header)
+                writer.writerow(['2026/11/29 21:21:05.438', '20', '20', '1'])
+            with pytest.raises(ValueError, match=message):
+                columns(path)
+
+
+def test_a_note_row_does_not_make_a_file_a_cloud_export(tmp_path):
+    path = tmp_path / 'unreported.csv'
+    path.write_text('\t说明：以下信号为应上报但未出现的信号\t\n\t信号名称\t,中文名称,CAN/LIN ID,网段ID\n'
+                    '\tAGS_ActTorqueBoost\t,扭矩模式反馈,031,16\n', encoding='gb18030')
+    assert is_cloud_csv(path) is False

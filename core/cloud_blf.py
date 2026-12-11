@@ -25,15 +25,19 @@ import struct
 import tempfile
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import islice
 
 import can
 from can.io import blf
 import numpy as np
 
 PREFIX = 'OSVANTA:CLOUD:1:'
-COLUMN = re.compile(r'^([^()]+)\((.*)\)/(\d+)ms$')
+# An export of selected signals ends each header with its period; one of every
+# signal leaves the period out of the header and names it in a band row above.
+COLUMN = re.compile(r'^([^()]+)\((.*)\)(?:/(\d+)ms)?$')
 COMPACT_TAG = re.compile(r'^([0-9A-Fa-f]{3}|[0-9A-Fa-f]{8})(\d{1,3})$')
 DEFAULT_TIME_COLUMNS = ('采集时间', 'Collection Time')
+HEADER_SEARCH_ROWS = 10
 
 
 def cache_directory():
@@ -80,10 +84,7 @@ def _resolve_time_column(headers: list[str], configured: str | None) -> str:
     raise ValueError(f'Missing timestamp column: {configured}')
 
 
-def columns(path, column_regex=None):
-    from core.supplemental_csv import csv_header
-    pattern = re.compile(column_regex) if isinstance(column_regex, str) else (column_regex or COLUMN)
-    encoding, headers = csv_header(path, 'auto', ',')
+def _signal_groups(headers, pattern):
     groups = {}
     for index, header in enumerate(headers):
         match = pattern.match(header.strip())
@@ -98,7 +99,52 @@ def columns(path, column_regex=None):
         if name in group:
             raise ValueError(f'Duplicate cloud signal: {name}')
         group[name] = index
-    return encoding, headers, groups
+    return groups
+
+
+def _names_signal(headers, pattern):
+    return any(match and _parse_column_tag(match[2]) is not None
+               for match in (pattern.match(header) for header in headers))
+
+
+def _read_header(path, pattern):
+    """Return the encoding, the header cells and the number of the row they are on.
+
+    An export of every signal opens with a band row that names a reporting
+    cycle every few hundred columns and is otherwise empty, so the header is
+    the first row that names a cloud signal, not always the first row. A file
+    that names none near its top is not a cloud export: its first row stands,
+    read and checked as before.
+    """
+    from core.supplemental_csv import SupplementalCSVError, csv_encoding, csv_header
+    encoding = csv_encoding(path, 'auto')
+    found = first = None
+    with Path(path).open(encoding=encoding, newline='') as stream:
+        for number, row in enumerate(islice(csv.reader(stream), HEADER_SEARCH_ROWS), 1):
+            if not any(value.strip() for value in row):
+                continue
+            headers = [value.strip() for value in row]
+            if first is None:
+                first = number
+            if _names_signal(headers, pattern):
+                found = headers, number
+                break
+    if found is None:
+        return (*csv_header(path, encoding, ','), first)
+    headers, number = found
+    if len(headers) != len(set(headers)):
+        raise SupplementalCSVError('CSV has duplicate column headers')
+    return encoding, headers, number
+
+
+def _parse(path, column_regex=None):
+    pattern = re.compile(column_regex) if isinstance(column_regex, str) else (column_regex or COLUMN)
+    encoding, headers, number = _read_header(path, pattern)
+    return encoding, headers, _signal_groups(headers, pattern), number
+
+
+def columns(path, column_regex=None):
+    return _parse(path, column_regex)[:3]
 
 
 def is_cloud_csv(path):
@@ -202,7 +248,7 @@ def convert_csv(path, settings, destination=None, progress=lambda text: None):
     import cantools
     path = Path(path).resolve()
     settings = copy.deepcopy(settings)
-    encoding, headers, groups = columns(path, settings.get('column_regex'))
+    encoding, headers, groups, header_row = _parse(path, settings.get('column_regex'))
     time_column = _resolve_time_column(headers, settings.get('time_column', '采集时间'))
     time_index = headers.index(time_column)
     packed_keyword = str(settings.get('packed_keyword', 'TestData'))
@@ -290,8 +336,9 @@ def convert_csv(path, settings, destination=None, progress=lambda text: None):
     records, frames, events = [], 0, 0
     with path.open(encoding=encoding, newline='') as stream:
         reader = csv.reader(stream)
-        next(reader)
-        for line, row in enumerate(reader, 2):
+        for _ in range(header_row):   # a band row, if any, then the header
+            next(reader, None)
+        for line, row in enumerate(reader, header_row + 1):
             if not any(cell.strip() for cell in row):
                 continue
             if len(row) != len(headers):

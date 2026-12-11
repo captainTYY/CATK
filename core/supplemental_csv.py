@@ -30,22 +30,26 @@ def source_path(spec: dict, measurement: str | Path) -> Path:
     return result if result.is_absolute() else measurement.parent / result
 
 
+def csv_encoding(path, encoding='auto'):
+    path = Path(path)
+    if encoding != 'auto':
+        return encoding
+    with path.open('rb') as stream:
+        sample = stream.read(65536)
+    for candidate in ('utf-8-sig', 'gb18030'):
+        try:
+            codecs.getincrementaldecoder(candidate)().decode(sample, final=False)
+            return candidate
+        except UnicodeError:
+            continue
+    raise SupplementalCSVError(f'Cannot determine CSV encoding: {path.name}')
+
+
 def csv_header(path, encoding='auto', delimiter=','):
     path = Path(path)
     if delimiter not in (',', ';', '\t'):
         raise SupplementalCSVError('CSV delimiter must be comma, semicolon or tab')
-    if encoding == 'auto':
-        with path.open('rb') as stream:
-            sample = stream.read(65536)
-        for candidate in ('utf-8-sig', 'gb18030'):
-            try:
-                codecs.getincrementaldecoder(candidate)().decode(sample, final=False)
-                encoding = candidate
-                break
-            except UnicodeError:
-                continue
-        else:
-            raise SupplementalCSVError(f'Cannot determine CSV encoding: {path.name}')
+    encoding = csv_encoding(path, encoding)
     with path.open(encoding=encoding, newline='') as stream:
         for row in csv.reader(stream, delimiter=delimiter):
             if any(value.strip() for value in row):
