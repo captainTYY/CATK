@@ -215,3 +215,39 @@ def test_template_preserves_current_recording_events_and_hidden_cursor(window):
     assert not window.btn_cursor1.isChecked()
     assert window.plot_panel._events == [(1.0, 'Current file event')]
     assert window.plot_panel.events_action.isChecked()
+
+
+def test_new_blank_resets_to_single_window_keeps_store_and_supports_undo(window, qapp):
+    configure(window)
+    panel = window.plot_panel
+    panel._stacked_plots[0].setXRange(2, 6, padding=0)
+    panel.move_cursor1(3.5)
+    panel.move_cursor2(4.5)
+    qapp.processEvents()
+    before = list(panel._driving_vb().viewRange()[0])
+    store = window.store
+
+    window.template_menu.populate()
+    blank_act = next(
+        a for a in window.template_menu.menu_widget.actions() if a.text() == '新建空白分析'
+    )
+    assert blank_act.isEnabled()
+
+    window.template_menu.start_blank()
+    qapp.processEvents()
+
+    assert window.store is store
+    assert window.measurement_path == 'current.csv'
+    assert panel.plotted_keys() == []
+    assert len(panel._window_specs) == 1
+    assert panel._window_specs[0]['name'] == '窗口 1'
+    assert panel._driving_vb().viewRange()[0] == pytest.approx(before, abs=0.05)
+    assert panel.v_line.value() == pytest.approx(3.5)
+    assert panel.v_line2.value() == pytest.approx(4.5)
+
+    panel.undo()
+    qapp.processEvents()
+
+    assert panel.plotted_keys() == ['CH1::A::Target', 'CH1::A::Feedback']
+    assert panel._stacked_row_keys == [['CH1::A::Target'], ['CH1::A::Feedback']]
+    assert panel._window_specs[1]['axis_mode'] == 'individual'

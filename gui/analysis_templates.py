@@ -102,6 +102,44 @@ def apply(window, template):
     return True
 
 
+def new_blank(window):
+    """Reset to a single blank plot window on the current measurement.
+
+    Preserves the loaded store, visible X range, cursors, and events, and
+    pushes an undo snapshot first so Ctrl+Z restores the previous view.
+    """
+    if window.store is None or window._refuse_while_loading('starting a blank analysis'):
+        return False
+    if window._calc_thread is not None:
+        QMessageBox.information(window, 'Calculation in progress', 'Wait for the signal calculation to finish.')
+        return False
+    panel = window.plot_panel
+    time_range = panel._visible_x_range()
+    cursors = panel.v_line.value(), panel.v_line2.value()
+    events = list(panel._events)
+    show_events = panel.events_action.isChecked()
+    window.playback.pause(publish=False)
+    panel.clear_all()
+    panel._window_specs = []
+    panel._window_active_id = None
+    panel._window_y_restore = {}
+    window._finding_plot_keys.clear()
+    window._pending_plot_type = 'windows'
+    window._apply_pending_plot_type()
+    if panel._windows_mode:
+        panel._rebuild_curves(preserve_selection=False)
+    if time_range:
+        panel._driving_vb().setXRange(*time_range, padding=0)
+    panel.move_cursor1(cursors[0])
+    panel.move_cursor2(cursors[1])
+    blocked = panel.events_action.blockSignals(True)
+    panel.events_action.setChecked(show_events)
+    panel.events_action.blockSignals(blocked)
+    panel.set_events(events)
+    window._announce_plotted_count()
+    return True
+
+
 def bind_profile(window, path):
     window._project_profile_path = str(Path(path).resolve()) if path else None
     window._analysis_templates_baseline = None
@@ -139,6 +177,8 @@ class TemplateMenu(QToolButton):
         title = menu.addAction(f'工程：{window.project.get("name") or "未命名"}')
         title.setEnabled(False)
         ready = window.store is not None and window._thread is None and window._calc_thread is None
+        blank = menu.addAction('新建空白分析', self.start_blank)
+        blank.setEnabled(ready)
         save = menu.addAction('保存当前分析为模板…', self.save_current)
         save.setEnabled(ready)
         menu.addSeparator()
@@ -170,6 +210,10 @@ class TemplateMenu(QToolButton):
         window.project['analysis_templates'] = deepcopy(library)
         window._analysis_templates_baseline = deepcopy(library)
         return True
+
+    def start_blank(self):
+        if new_blank(self.window):
+            self.window._log('Blank analysis started (Ctrl+Z to undo).')
 
     def save_current(self):
         name, ok = QInputDialog.getText(self.window, '保存分析模板', '模板名称')
