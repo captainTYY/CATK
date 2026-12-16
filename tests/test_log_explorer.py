@@ -616,3 +616,80 @@ def test_delete_shortcut_routes_by_focus_between_log_explorer_and_plot(qapp, tmp
         _stop_file_system_watch(explorer)
         window.close()
         qapp.processEvents()
+
+
+def test_log_explorer_shows_modified_date_column_and_sorts_by_date(qapp, tmp_path):
+    import os
+    import time
+    from datetime import datetime
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gui.log_explorer import LogExplorer
+    from gui import ui_style
+
+    older = tmp_path / 'older.csv'
+    newer = tmp_path / 'newer.csv'
+    older.write_text('Timestamps [s],X\n0,10\n', encoding='utf-8')
+    newer.write_text('Timestamps [s],X\n0,20\n', encoding='utf-8')
+    older_ts = datetime(2025, 11, 5, 8, 15, 10).timestamp()
+    newer_ts = datetime(2026, 12, 16, 14, 17, 35).timestamp()
+    os.utime(older, (older_ts, older_ts))
+    os.utime(newer, (newer_ts, newer_ts))
+
+    explorer = LogExplorer()
+    explorer.resize(400, 300)
+    try:
+        explorer.set_root(str(tmp_path))
+        explorer.show()
+        older_idx = explorer.model.index(str(older))
+        newer_idx = explorer.model.index(str(newer))
+        deadline = time.monotonic() + 5
+        while (not older_idx.isValid() or not newer_idx.isValid()
+               or explorer.model.rowCount(explorer.tree.rootIndex()) < 2):
+            assert time.monotonic() < deadline
+            qapp.processEvents()
+            QTest.qWait(20)
+            older_idx = explorer.model.index(str(older))
+            newer_idx = explorer.model.index(str(newer))
+
+        assert not explorer.tree.isHeaderHidden()
+        assert not explorer.tree.isColumnHidden(0)
+        assert not explorer.tree.isColumnHidden(3)
+        assert explorer.tree.isColumnHidden(1)
+        assert explorer.tree.isColumnHidden(2)
+        assert explorer.model.headerData(0, Qt.Orientation.Horizontal) == '名称'
+        assert explorer.model.headerData(3, Qt.Orientation.Horizontal) == '修改日期'
+
+        older_date = older_idx.siblingAtColumn(3)
+        newer_date = newer_idx.siblingAtColumn(3)
+        assert older_date.data(Qt.ItemDataRole.DisplayRole) == '25-11-05 08:15'
+        assert newer_date.data(Qt.ItemDataRole.DisplayRole) == '26-12-16 14:17'
+        assert older_date.data(Qt.ItemDataRole.ToolTipRole) == '2025-11-05 08:15:10'
+        assert newer_date.data(Qt.ItemDataRole.ToolTipRole) == '2026-12-16 14:17:35'
+
+        root_idx = explorer.tree.rootIndex()
+
+        def row_names():
+            return [explorer.model.index(r, 0, root_idx).data()
+                    for r in range(explorer.model.rowCount(root_idx))]
+
+        explorer.tree.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+        deadline = time.monotonic() + 3
+        while row_names() != ['newer.csv', 'older.csv']:
+            assert time.monotonic() < deadline, f'unexpected desc order: {row_names()}'
+            qapp.processEvents()
+            QTest.qWait(20)
+
+        explorer.tree.sortByColumn(3, Qt.SortOrder.AscendingOrder)
+        deadline = time.monotonic() + 3
+        while row_names() != ['older.csv', 'newer.csv']:
+            assert time.monotonic() < deadline, f'unexpected asc order: {row_names()}'
+            qapp.processEvents()
+            QTest.qWait(20)
+
+        assert 'QHeaderView::section' in ui_style.log_explorer_qss('dark')
+        assert 'QHeaderView::section' in ui_style.log_explorer_qss('light')
+    finally:
+        _stop_file_system_watch(explorer)
+        explorer.close()
+        qapp.processEvents()

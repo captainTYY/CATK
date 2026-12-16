@@ -12,7 +12,8 @@ from PySide6.QtCore import Qt, Signal, QDir, QEvent, QMimeData, QProcess, QThrea
 from PySide6.QtGui import QShortcut, QKeySequence, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFileSystemModel, QHBoxLayout,
-    QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTreeView, QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTreeView,
+    QVBoxLayout, QWidget,
 )
 
 from core import log_file_operations as file_ops
@@ -43,6 +44,33 @@ class _FileJob(QThread):
             self.result = file_ops.Result(errors=[str(exc)])
 
 
+class _LogFileSystemModel(QFileSystemModel):
+    NAME_COLUMN = 0
+    DATE_COLUMN = 3
+    DATE_DISPLAY_FORMAT = 'yy-MM-dd HH:mm'
+    DATE_TOOLTIP_FORMAT = 'yyyy-MM-dd HH:mm:ss'
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            if section == self.NAME_COLUMN:
+                return '名称'
+            if section == self.DATE_COLUMN:
+                return '修改日期'
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if index.isValid() and index.column() == self.DATE_COLUMN:
+            if role == Qt.ItemDataRole.DisplayRole:
+                dt = self.lastModified(index)
+                return dt.toString(self.DATE_DISPLAY_FORMAT) if dt.isValid() else ''
+            if role == Qt.ItemDataRole.ToolTipRole:
+                dt = self.lastModified(index)
+                return dt.toString(self.DATE_TOOLTIP_FORMAT) if dt.isValid() else ''
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        return super().data(index, role)
+
+
 class LogExplorer(QWidget):
     fileActivated = Signal(str)
     rootChanged = Signal(str)
@@ -57,20 +85,32 @@ class LogExplorer(QWidget):
         self.root_path = ''
         self._file_job = None
         self._last_file_result = file_ops.Result()
-        self.model = QFileSystemModel(self)
+        self.model = _LogFileSystemModel(self)
         self.model.setReadOnly(True)
         self.model.setFilter(QDir.Filter.AllDirs | QDir.Filter.Files | QDir.Filter.NoDotAndDotDot)
         self.model.setNameFilterDisables(False)
         self._filter('')
         self.tree = QTreeView()
         self.tree.setModel(self.model)
-        self.tree.setHeaderHidden(True)
+        self.tree.setHeaderHidden(False)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tree.setToolTip('右键：打开文件夹、复制、粘贴、压缩 / 解压 ZIP、删除；支持 Ctrl+C / Ctrl+V / Delete')
-        for column in range(1, 4):
-            self.tree.hideColumn(column)
+        self.tree.hideColumn(1)
+        self.tree.hideColumn(2)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionsMovable(False)
+        header.setSortIndicatorShown(True)
+        header.setMinimumSectionSize(56)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        date_width = min(
+            112,
+            max(88, self.tree.fontMetrics().horizontalAdvance('26-12-16 23:59') + 18),
+        )
+        header.resizeSection(3, date_width)
         self.tree.setSortingEnabled(True)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
@@ -202,6 +242,7 @@ class LogExplorer(QWidget):
         if not index.isValid():
             self.tree.clearSelection()
             return Path(self.root_path) if self.root_path else None
+        index = index.siblingAtColumn(0)
         if not self.tree.selectionModel().isSelected(index):
             self.tree.setCurrentIndex(index)
         return Path(self.model.filePath(index))

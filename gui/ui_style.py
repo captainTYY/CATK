@@ -578,6 +578,25 @@ QTreeView::item:selected {{
     background: {t.accent_soft};
     color: {t.accent_soft_text};
 }}
+QHeaderView {{
+    background: {t.surface_alt};
+    border: none;
+}}
+QHeaderView::section {{
+    background: {t.surface_alt};
+    color: {t.header_ink};
+    border: none;
+    border-bottom: 1px solid {t.border};
+    border-right: 1px solid {t.border};
+    padding: 3px 6px;
+    font-weight: 600;
+}}
+QHeaderView::section:last {{
+    border-right: none;
+}}
+QHeaderView::section:hover {{
+    background: {t.item_hover};
+}}
 '''
 
 
