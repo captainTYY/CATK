@@ -81,6 +81,35 @@ flowchart LR
 2. **确认数据库映射**：包含原始 CAN/LIN 帧的文件可在 **Databases**（或 **File ▸ Project settings** 工程配置）中指定 DBC / ARXML / LDF，也可直接依赖工程自动匹配，按 `F9` 解码。
 3. **观察、对比与保存**：双击、拖拽或按 `Space` 将信号加入当前窗口；拖动底部时间标尺缩放，左键 / `Shift+左键` 放置双光标读取差值；通过 **分析模板**、**File ▸ Save project** 或 **File ▸ Export plotted signals**（`Ctrl+E`）沉淀分析视图与结果。
 
+### 高频场景操作指南
+
+<details>
+<summary><strong>场景一：首次建立项目工程与多 DBC 绑定（以后切换同项目日志免重复配库）</strong></summary>
+
+1. 点击左侧 **Log Explorer** 中的 **Open folder…**（或在 **File ▸ Project settings** 中配置项目目录），即可在左侧树直接浏览并双击打开目录或 ZIP 里的日志。
+2. 点击顶部 **Databases** 为各通道绑定 DBC / ARXML / LDF（同一通道支持按优先级挂载多份 DBC：同名同 ID 自动合并补充信号，差异定义分开保留展示）；配好后按 `F9`（**Decode**）解码。
+3. 点击 **File ▸ Save project** 保存为项目配置文件（`.json`）；后续点击 **File ▸ Open project** 加载该工程后，切换同项目不同日志可自动复用通道-DBC 映射与默认设置。
+
+</details>
+
+<details>
+<summary><strong>场景二：车云 CSV 导入与打包为单文件回放 BLF</strong></summary>
+
+1. 直接打开车云导出 CSV（或同目录下的 `{measurement_stem}.csv` 配合 **File ▸ Project settings** 的补充 CSV 源配置），支持中英文车云表头及首行带分类标识的整车 CSV。
+2. 在顶部回放栏确认时间基准：车云导出的本地时间记录选 **`Cloud local wall time`**，常规总线 UTC 记录选 **`BLF UTC → local`**，避免时区二次偏移；按需在 **File ▸ Project settings** 设置 **`Stale after`** 标注信号过期区间。
+3. 点击 **File ▸ Save playback BLF…** 导出单文件回放 BLF（内嵌 DBC 契约与 `GLOBAL_MARKER` 缺失标记）；发给同事复现问题时，对方直接打开该 BLF 即可看数，无需再附带 CSV 或 DBC。
+
+</details>
+
+<details>
+<summary><strong>场景三：多窗口看波形、分析模板与常用交互</strong></summary>
+
+1. 点击工具栏 **`+ 窗口`** 新增观察窗口；右键窗口图例或曲线可切换 **`共轴` / `独立轴`**、设置目标添加窗口或移除曲线；支持直接拖拽图例中的信号调整顺序或跨窗移动。
+2. 底部时间标尺滚轮缩放（可细至 10 ms 级）、左键拖动平移；图区左键 / `Shift+左键` 放置双光标 `C1 / C2`，上方自动显示差值与读数；工具栏支持一键切换 **`Table`**（表格视图）、**`采样点`** 与 **`线宽 自动`**（`1–8 px`）。
+3. 配好一套常用信号组合后，点击 **`分析模板` ▸ `保存当前分析为模板…`** 存入当前工程；切换其他日志时直接点模板即可一键套用，需要从零排查时点 **`分析模板` ▸ `新建空白分析`** 快速清空画布。
+
+</details>
+
 ## 支持格式
 
 | 日志格式 | 数据内容 | 数据库要求 |
@@ -97,7 +126,7 @@ flowchart LR
 
 ### 方式一：绿色便携版（推荐给标定与测试同事）
 
-1. 从 [Releases](https://github.com/captainTYY/CATK/releases) 下载（或直接解压团队内部分享的）Windows 便携压缩包。
+1. 解压同事分享的 Windows 便携压缩包，或从 [Releases](https://github.com/captainTYY/CATK/releases) 获取。
 2. 双击运行 `BusLogAnalyzer.exe` 即可使用，**无需安装 Python 或其他运行库**。
 3. 命令行恢复指定会话：`BusLogAnalyzer.exe --config session.json`。
 
