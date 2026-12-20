@@ -94,8 +94,8 @@ def test_the_about_dialog_has_no_survey_and_credits_upstream(dialog):
 
 
 @pytest.mark.parametrize("link, text, url", [
-    ("ask_link", "Ask a question", "https://github.com/jintaotian460-Tony/CATK/discussions"),
-    ("report_link", "Report a problem", "https://github.com/jintaotian460-Tony/CATK/issues"),
+    ("ask_link", "Ask a question", "https://github.com/captainTYY/CATK/discussions"),
+    ("report_link", "Report a problem", "https://github.com/captainTYY/CATK/issues"),
 ])
 def test_the_project_links_open_their_pages(dialog, monkeypatch, link, text, url):
     """The same ways to reach the project as the Help menu."""

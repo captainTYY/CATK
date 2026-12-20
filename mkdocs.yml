@@ -11,9 +11,9 @@ site_name: CATK
 site_description: >-
   User guide for CATK, a portable Windows tool that loads automotive
   measurements, decodes CAN and LIN signals, and provides telemetry observation.
-site_url: https://jintaotian460-tony.github.io/CATK/
-repo_url: https://github.com/jintaotian460-Tony/CATK
-repo_name: jintaotian460-Tony/CATK
+site_url: https://captaintyy.github.io/CATK/
+repo_url: https://github.com/captainTYY/CATK
+repo_name: captainTYY/CATK
 edit_uri: edit/main/guide/
 docs_dir: guide
 exclude_docs: |

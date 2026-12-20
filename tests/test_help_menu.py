@@ -93,15 +93,15 @@ def test_the_log_folder_opens_where_the_running_log_is(menu, opened, monkeypatch
 def test_the_links_lead_to_pages_that_last():
     # A copy of the application keeps its links for as long as it is used:
     # the Discussions front page rather than one discussion, and the issue list.
-    assert GETTING_STARTED_URL == 'https://github.com/jintaotian460-Tony/CATK/blob/main/guide/getting-started.md'
-    assert DISCUSSIONS_URL == 'https://github.com/jintaotian460-Tony/CATK/discussions'
-    assert ISSUES_URL == 'https://github.com/jintaotian460-Tony/CATK/issues'
+    assert GETTING_STARTED_URL == 'https://github.com/captainTYY/CATK/blob/main/guide/getting-started.md'
+    assert DISCUSSIONS_URL == 'https://github.com/captainTYY/CATK/discussions'
+    assert ISSUES_URL == 'https://github.com/captainTYY/CATK/issues'
 
 
 def test_the_guide_publishes_the_page_the_menu_opens():
     config = (REPO / 'mkdocs.yml').read_text(encoding='utf-8')
     assert 'site_name: CATK' in config
-    assert 'repo_url: https://github.com/jintaotian460-Tony/CATK' in config
+    assert 'repo_url: https://github.com/captainTYY/CATK' in config
     assert 'docs_dir: guide' in config
     assert 'getting-started.md' in config
     assert (REPO / 'guide' / 'getting-started.md').is_file()

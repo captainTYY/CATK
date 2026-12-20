@@ -97,7 +97,7 @@ flowchart LR
 
 ### 方式一：绿色便携版（推荐给标定与测试同事）
 
-1. 从 [Releases](https://github.com/jintaotian460-Tony/CATK/releases) 下载（或直接解压团队内部分享的）Windows 便携压缩包。
+1. 从 [Releases](https://github.com/captainTYY/CATK/releases) 下载（或直接解压团队内部分享的）Windows 便携压缩包。
 2. 双击运行 `BusLogAnalyzer.exe` 即可使用，**无需安装 Python 或其他运行库**。
 3. 命令行恢复指定会话：`BusLogAnalyzer.exe --config session.json`。
 
@@ -107,7 +107,7 @@ flowchart LR
 ### 方式二：从源码运行（Python 3.12 · Windows）
 
 ```powershell
-git clone https://github.com/jintaotian460-Tony/CATK.git
+git clone https://github.com/captainTYY/CATK.git
 cd CATK
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1

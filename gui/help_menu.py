@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QMenu, QWidget
 
 from gui import app_data, app_log
 
-REPO_URL = 'https://github.com/jintaotian460-Tony/CATK'
+REPO_URL = 'https://github.com/captainTYY/CATK'
 GUIDE_URL = REPO_URL + '/blob/main/guide/'
 GETTING_STARTED_URL = GUIDE_URL + 'getting-started.md'
 DISCUSSIONS_URL = REPO_URL + '/discussions'

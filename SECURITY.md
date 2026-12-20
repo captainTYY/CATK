@@ -26,7 +26,7 @@
 如发现安全问题（例如：畸形 `BLF / ASC / MF4 / MDF / CSV / DBC / ARXML / LDF` 输入导致异常执行，或应用在未授权位置残留测量数据副本），请**勿在公开 GitHub Issue 中披露**，更不要附带任何真实项目 DBC 或实车日志。
 
 请通过 GitHub 私密通道提交：
-- [CATK Security Advisories](https://github.com/jintaotian460-Tony/CATK/security/advisories)
+- [CATK Security Advisories](https://github.com/captainTYY/CATK/security/advisories)
 
 反馈时请尽量包含：
 - 问题描述与潜在影响
