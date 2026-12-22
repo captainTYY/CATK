@@ -280,10 +280,15 @@ class LogExplorer(QWidget):
         compress_action = menu.addAction('压缩为 ZIP')
         compress_action.setEnabled(not busy)
         compress_action.triggered.connect(lambda: self._compress_to_zip(selected))
-        if path.is_file() and path.suffix.lower() in self.ARCHIVE_SUFFIXES:
-            extract_action = menu.addAction('解压 ZIP')
+        # Every archive in the selection, not just the row under the cursor:
+        # the other file actions already work on the whole selection.
+        archives = [item for item in selected
+                    if item.is_file() and item.suffix.lower() in self.ARCHIVE_SUFFIXES]
+        if archives:
+            extract_action = menu.addAction(
+                '解压 ZIP' if len(archives) == 1 else f'解压 {len(archives)} 个 ZIP')
             extract_action.setEnabled(not busy)
-            extract_action.triggered.connect(lambda: self._extract_zip(path))
+            extract_action.triggered.connect(lambda: self._extract_zip(archives))
         menu.addSeparator()
         delete_action = menu.addAction('删除（移入回收站）')
         delete_action.setShortcut(QKeySequence(Qt.Key.Key_Delete))
@@ -357,8 +362,9 @@ class LogExplorer(QWidget):
     def _compress_to_zip(self, paths):
         self._start_file_operation('压缩', file_ops.compress, [Path(path) for path in paths])
 
-    def _extract_zip(self, path):
-        self._start_file_operation('解压', file_ops.extract, Path(path))
+    def _extract_zip(self, paths):
+        self._start_file_operation('解压', file_ops.extract_all,
+                                   [Path(path) for path in paths])
 
     def _delete_selection(self, paths):
         # Recycle Bin, never an erase: a mis-click on a production log is

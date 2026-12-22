@@ -9,10 +9,13 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QToolButton, QMenu
+from PySide6.QtCore import QByteArray, QMimeData, Qt
+from PySide6.QtGui import QDrag
+from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMessageBox,
+                               QToolButton, QMenu)
 
 from core.analysis_templates import (KIND, STYLE_FIELDS, normalise_template,
-                                     normalise_library, write_library)
+                                     normalise_library, write_library, grouped_names, filed)
 from core.calculated_signals import CalculatedSignalManager, formula_references
 from gui import signal_inheritance
 
@@ -157,6 +160,109 @@ def bind_profile(window, path):
         window._log(f'Project template library not linked: {exc}')
 
 
+class _TemplatePopup(QMenu):
+    MIME_TYPE = 'application/x-osvanta-analysis-template'
+
+    def __init__(self, owner, parent=None, target_group=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.target_group = target_group
+        self.setAcceptDrops(True)
+        self._drag_action = None
+        self._drag_start = None
+
+    @staticmethod
+    def _template_name(action):
+        if action is None:
+            return None
+        value = action.data()
+        return value if isinstance(value, str) and value else None
+
+    def _start_template_drag(self, name):
+        mime = QMimeData()
+        mime.setData(self.MIME_TYPE, QByteArray(name.encode('utf-8')))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        return drag.exec(Qt.DropAction.MoveAction)
+
+    @staticmethod
+    def _drop_name(event):
+        data = event.mimeData().data(_TemplatePopup.MIME_TYPE)
+        try:
+            name = bytes(data).decode('utf-8')
+        except (UnicodeDecodeError, TypeError):
+            return None
+        return name if name else None
+
+    def _group_action_at(self, position):
+        action = self.actionAt(position)
+        if action is None:
+            return None
+        submenu = action.menu()
+        if (isinstance(submenu, _TemplatePopup)
+                and submenu.target_group is not None):
+            return action
+        return None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            action = self.actionAt(event.position().toPoint())
+            if self._template_name(action) and action.isEnabled():
+                self._drag_action = action
+                self._drag_start = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._drag_action is not None
+                and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.position().toPoint() - self._drag_start).manhattanLength()
+                >= QApplication.startDragDistance()):
+            name = self._template_name(self._drag_action)
+            self._drag_action = None
+            self._drag_start = None
+            if name:
+                self._start_template_drag(name)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_action = None
+        self._drag_start = None
+        super().mouseReleaseEvent(event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(self.MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event):
+        if not event.mimeData().hasFormat(self.MIME_TYPE):
+            event.ignore()
+            return
+        if self.target_group is None:
+            action = self._group_action_at(event.position().toPoint())
+            if action is not None:
+                self.setActiveAction(action)
+                submenu = action.menu()
+                if not submenu.isVisible():
+                    submenu.popup(self.mapToGlobal(self.actionGeometry(action).topRight()))
+        event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        name = self._drop_name(event)
+        target = self.target_group
+        if target is None:
+            action = self._group_action_at(event.position().toPoint())
+            submenu = action.menu() if action is not None else None
+            target = submenu.target_group if isinstance(submenu, _TemplatePopup) else None
+        if (target is not None and name is not None
+                and self.owner.move_template_to_group(name, target)):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+
 class TemplateMenu(QToolButton):
     def __init__(self, window):
         super().__init__(window)
@@ -164,12 +270,26 @@ class TemplateMenu(QToolButton):
         self.setText('分析模板')
         self.setAccessibleName('工程分析模板')
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.menu_widget = QMenu(self)
+        self.menu_widget = _TemplatePopup(self, parent=self)
         self.setMenu(self.menu_widget)
         self.menu_widget.aboutToShow.connect(self.populate)
+        # Made once: populate() clears the menu every time it opens.
+        self.filing_menu = QMenu('分组', self.menu_widget)
+        self.group_menus = {}
 
     def library(self):
         return self.window.project.get('analysis_templates', {})
+
+    def groups(self):
+        return [group for group, _names in grouped_names(self.library()) if group]
+
+    def _group_menu(self, group):
+        """The second-level menu that holds a group's templates."""
+        if group not in self.group_menus:
+            self.group_menus[group] = _TemplatePopup(
+                self, parent=self.menu_widget, target_group=group)
+            self.group_menus[group].setTitle(group)
+        return self.group_menus[group]
 
     def populate(self):
         menu, window = self.menu_widget, self.window
@@ -182,14 +302,40 @@ class TemplateMenu(QToolButton):
         save = menu.addAction('保存当前分析为模板…', self.save_current)
         save.setEnabled(ready)
         menu.addSeparator()
-        for name in self.library():
+        library = self.library()
+        sections = grouped_names(library)
+        # An unfiled template sits on the menu itself; a filed one is found
+        # one level down, under its group.
+        ungrouped = sections.pop(0)[1] if sections and not sections[0][0] else []
+        for name in ungrouped:
             action = menu.addAction(name, lambda _checked=False, name=name: self.use(name))
+            action.setData(name)
             action.setEnabled(ready)
-        if not self.library():
+        if ungrouped and sections:
+            menu.addSeparator()
+        for group, names in sections:
+            submenu = self._group_menu(group)
+            submenu.clear()
+            # The template's own name stays the action text: it is what the
+            # release scenario and the eye look for.
+            for name in names:
+                action = submenu.addAction(name, lambda _checked=False, name=name: self.use(name))
+                action.setData(name)
+                action.setEnabled(ready)
+            menu.addMenu(submenu)
+        for group in set(self.group_menus) - {group for group, _names in sections}:
+            self.group_menus.pop(group).deleteLater()
+        if not library:
             menu.addAction('本工程尚无模板').setEnabled(False)
         menu.addSeparator()
-        menu.addAction('重命名模板…', self.rename).setEnabled(bool(self.library()))
-        menu.addAction('删除模板…', self.delete).setEnabled(bool(self.library()))
+        menu.addAction('重命名模板…', self.rename).setEnabled(bool(library))
+        menu.addAction('删除模板…', self.delete).setEnabled(bool(library))
+        menu.addMenu(self.filing_menu)
+        self.filing_menu.clear()
+        self.filing_menu.addAction('设置模板分组…', self.file_template).setEnabled(bool(library))
+        groups = self.groups()
+        self.filing_menu.addAction('重命名分组…', self.rename_group).setEnabled(bool(groups))
+        self.filing_menu.addAction('解除分组…', self.dissolve_group).setEnabled(bool(groups))
 
     def persist(self, library):
         window = self.window
@@ -224,7 +370,10 @@ class TemplateMenu(QToolButton):
         if name in library and QMessageBox.question(self.window, '覆盖模板', f'覆盖“{name}”？') != QMessageBox.StandardButton.Yes:
             return
         try:
-            library[name] = capture(self.window)
+            template = capture(self.window)
+            # Filing is not part of the analysis: an updated template stays
+            # in the group it was put in.
+            library[name] = filed(template, library[name].get('group', '')) if name in library else template
             if self.persist(library):
                 self.window._log(f'Analysis template saved: {name}')
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -258,6 +407,77 @@ class TemplateMenu(QToolButton):
         name, ok = self.choose('删除模板')
         if ok and QMessageBox.question(self.window, '删除模板', f'删除“{name}”？') == QMessageBox.StandardButton.Yes:
             self._persist_edit({key: value for key, value in self.library().items() if key != name})
+
+    def move_template_to_group(self, name, group):
+        """Move one template to *group* and persist the library atomically."""
+        library = self.library()
+        if name not in library or group not in self.groups():
+            return False
+        if library[name].get('group', '') == group:
+            return True
+        updated = deepcopy(library)
+        updated[name] = filed(updated[name], group)
+        try:
+            if not self.persist(updated):
+                return False
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            QMessageBox.critical(self.window, '保存模板失败', str(exc))
+            return False
+        # The visible QMenu may still be handling dropEvent; refresh after it
+        # returns so its popup hierarchy is not cleared underneath Qt.
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self.populate)
+        return True
+
+    def file_template(self):
+        """Put one template in a group; an empty name takes it out of every group."""
+        name, ok = self.choose('设置模板分组')
+        if not ok:
+            return
+        groups = self.groups()
+        current = self.library()[name].get('group', '')
+        group, ok = QInputDialog.getItem(
+            self.window, '设置模板分组', f'“{name}”所属的分组（可输入新名称，留空为不分组）',
+            [*groups, ''], groups.index(current) if current in groups else len(groups), True)
+        if not ok or group.strip() == current:
+            return
+        library = deepcopy(self.library())
+        library[name] = filed(library[name], group.strip())
+        self._persist_edit(library)
+
+    def rename_group(self):
+        """Rename a group for every template in it; an existing name takes them all in."""
+        groups = self.groups()
+        group, ok = QInputDialog.getItem(self.window, '重命名分组', '分组', groups, 0, False)
+        if not ok:
+            return
+        name, ok = QInputDialog.getText(self.window, '重命名分组', '新名称', text=group)
+        if not ok or not name.strip() or name.strip() == group:
+            return
+        name = name.strip()
+        moving = [key for key, template in self.library().items() if template.get('group') == group]
+        if name in groups and QMessageBox.question(
+                self.window, '合并分组',
+                f'“{name}”已存在，把“{group}”里的 {len(moving)} 个模板并入？') != QMessageBox.StandardButton.Yes:
+            return
+        library = deepcopy(self.library())
+        for key in moving:
+            library[key] = filed(library[key], name)
+        self._persist_edit(library)
+
+    def dissolve_group(self):
+        """Take every template out of a group; the group goes with its last one."""
+        group, ok = QInputDialog.getItem(self.window, '解除分组', '分组', self.groups(), 0, False)
+        if not ok:
+            return
+        moving = [key for key, template in self.library().items() if template.get('group') == group]
+        if QMessageBox.question(self.window, '解除分组',
+                                f'把“{group}”里的 {len(moving)} 个模板移出分组？') != QMessageBox.StandardButton.Yes:
+            return
+        library = deepcopy(self.library())
+        for key in moving:
+            library[key] = filed(library[key], '')
+        self._persist_edit(library)
 
     def _persist_edit(self, library):
         try:

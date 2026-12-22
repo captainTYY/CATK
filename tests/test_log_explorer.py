@@ -194,7 +194,7 @@ def test_log_tree_basic_file_operations(qapp, tmp_path, monkeypatch):
         _wait_file_job(qapp, explorer)
         archive = root / 'case.zip'
         assert archive.is_file()
-        explorer._extract_zip(archive)
+        explorer._extract_zip([archive])
         assert not _wait_file_job(qapp, explorer).errors
         extracted = root / 'case (1)' / 'case'
         assert extracted != package
@@ -249,7 +249,7 @@ def test_log_tree_file_operations_never_overwrite_and_reject_zip_escape(
         safe_archive = root / 'case (1).zip'
         assert safe_archive.is_file()
 
-        explorer._extract_zip(safe_archive)
+        explorer._extract_zip([safe_archive])
         _wait_file_job(qapp, explorer)
         assert (existing_extract / 'keep.txt').read_text(encoding='utf-8') == 'existing folder'
         extracted = root / 'case (1) (1)'
@@ -258,7 +258,7 @@ def test_log_tree_file_operations_never_overwrite_and_reject_zip_escape(
         unsafe_archive = root / 'unsafe.zip'
         with zipfile.ZipFile(unsafe_archive, 'w') as archive:
             archive.writestr('../escaped.txt', 'must not escape')
-        explorer._extract_zip(unsafe_archive)
+        explorer._extract_zip([unsafe_archive])
         _wait_file_job(qapp, explorer)
         assert not (root.parent / 'escaped.txt').exists()
         assert not (root / 'unsafe').exists()
@@ -266,6 +266,77 @@ def test_log_tree_file_operations_never_overwrite_and_reject_zip_escape(
         assert 'unsafe entry' in warning.call_args.args[-1]
     finally:
         QApplication.clipboard().clear()
+        _stop_file_system_watch(explorer)
+        window.close()
+        qapp.processEvents()
+
+
+def test_log_tree_extracts_every_zip_in_the_selection(qapp, tmp_path, monkeypatch):
+    import time
+    import zipfile
+    from PySide6.QtTest import QTest
+    from gui.main_window import MainWindow
+
+    warning = Mock()
+    monkeypatch.setattr(QMessageBox, 'warning', warning)
+    root = tmp_path / 'logs'
+    root.mkdir()
+    archives = []
+    for name in ('CAN', 'LIN'):
+        path = root / f'{name}.zip'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('Recorder.csv', name)
+        archives.append(path)
+    broken = root / 'broken.zip'
+    broken.write_bytes(b'bad ZIP')
+    log = root / 'a.csv'
+    log.write_text('Timestamps [s],X\n0,10\n', encoding='utf-8')
+    (root / 'folder').mkdir()
+
+    window = MainWindow('Batch extract test', 'test')
+    explorer = window.log_explorer
+    try:
+        explorer.set_root(str(root))
+        # Let the tree finish listing before selecting: a row that arrives
+        # while the unshown view holds a selection makes it drop that selection.
+        # (A shown view keeps it, a new file in the folder included.)
+        tree = explorer.tree.rootIndex()
+        deadline = time.monotonic() + 10
+        while explorer.model.rowCount(tree) != 5:
+            assert time.monotonic() < deadline
+            qapp.processEvents()
+            QTest.qWait(20)
+        for _ in range(3):
+            qapp.processEvents()
+            QTest.qWait(50)
+        # The whole tree: three archives among logs and folders.
+        explorer.tree.selectAll()
+        qapp.processEvents()
+        assert len(explorer._selected_paths()) == 5
+
+        menu = explorer._context_menu(broken)
+        labels = [action.text() for action in menu.actions()]
+        assert '解压 3 个 ZIP' in labels and '解压 ZIP' not in labels
+        next(action for action in menu.actions() if action.text() == '解压 3 个 ZIP').trigger()
+        result = _wait_file_job(qapp, explorer)
+
+        assert set(result.paths) == {root / 'CAN', root / 'LIN'}
+        assert (root / 'CAN' / 'Recorder.csv').read_text(encoding='utf-8') == 'CAN'
+        assert (root / 'LIN' / 'Recorder.csv').read_text(encoding='utf-8') == 'LIN'
+        # The archives stay; a bad one is reported without holding the others back.
+        assert all(path.is_file() for path in archives) and broken.is_file()
+        assert not (root / 'broken').exists()
+        assert warning.call_count == 1
+        reported = warning.call_args.args[-1]
+        assert 'broken.zip' in reported and 'CAN.zip' not in reported
+        assert log.read_text(encoding='utf-8') == 'Timestamps [s],X\n0,10\n'
+
+        # One archive selected: the menu reads as before.
+        explorer.tree.clearSelection()
+        explorer.tree.setCurrentIndex(explorer.model.index(str(archives[0])))
+        menu = explorer._context_menu(archives[0])
+        assert '解压 ZIP' in [action.text() for action in menu.actions()]
+    finally:
         _stop_file_system_watch(explorer)
         window.close()
         qapp.processEvents()

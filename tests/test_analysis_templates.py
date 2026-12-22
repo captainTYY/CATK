@@ -6,7 +6,7 @@ import pytest
 
 from core.signal_store import SignalStore
 from core.project_config import save_project, load_project
-from core.analysis_templates import normalise_template, write_library
+from core.analysis_templates import normalise_template, write_library, filed, grouped_names
 from gui.main_window import MainWindow
 from gui import analysis_templates
 from core.calculated_signals import CalculatedSignalDefinition
@@ -251,3 +251,263 @@ def test_new_blank_resets_to_single_window_keeps_store_and_supports_undo(window,
     assert panel.plotted_keys() == ['CH1::A::Target', 'CH1::A::Feedback']
     assert panel._stacked_row_keys == [['CH1::A::Target'], ['CH1::A::Feedback']]
     assert panel._window_specs[1]['axis_mode'] == 'individual'
+
+
+def test_template_group_is_validated_kept_in_the_project_and_listed(window, tmp_path):
+    template = configure(window)
+    assert 'group' not in template
+    assert grouped_names({'A': template, 'B': template}) == [('', ['A', 'B'])]
+    for bad in ('   ', ['电机'], 3):
+        with pytest.raises(ValueError, match='group'):
+            normalise_template({**template, 'group': bad})
+    motor = normalise_template({**template, 'group': ' 电机 '})
+    assert motor['group'] == '电机'
+    # Filed out again, a template reads as never grouped.
+    assert 'group' not in filed(motor, '')
+    library = {'Loose': template, 'M': motor, 'H': filed(template, 'HMI'),
+               'm': motor, 'Back': template}
+    # Ungrouped first in library order, then each group where it is first used.
+    assert grouped_names(library) == [('', ['Loose', 'Back']), ('电机', ['M', 'm']), ('HMI', ['H'])]
+    profile = tmp_path/'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    write_library(profile, library)
+    assert load_project(profile)['project']['analysis_templates']['M']['group'] == '电机'
+    analysis_templates.bind_profile(window, profile)
+    assert window.template_menu.groups() == ['电机', 'HMI']
+
+
+def _menu_texts(window):
+    window.template_menu.populate()
+    return [action.text() for action in window.template_menu.menu_widget.actions()]
+
+
+def _after_save_command(texts):
+    return texts[texts.index('保存当前分析为模板…') + 1:]
+
+
+def test_template_menu_lists_groups_as_second_level_menus(window):
+    template = configure(window)
+    menu = window.template_menu
+    texts = lambda submenu: [action.text() for action in submenu.actions()]
+    window.project['analysis_templates'] = {
+        'Loose': template, 'M': filed(template, '电机'), 'H': filed(template, 'HMI')}
+    # An unfiled template on the menu itself; every group one level down.
+    assert _after_save_command(_menu_texts(window)) == [
+        '', 'Loose', '', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
+    assert texts(menu.group_menus['电机']) == ['M'] and texts(menu.group_menus['HMI']) == ['H']
+    assert [action.isEnabled() for action in menu.filing_menu.actions()] == [True, True, True]
+
+    # Without groups the menu is the old one, plus the filing entry.
+    window.project['analysis_templates'] = {'A': template, 'B': template}
+    assert _after_save_command(_menu_texts(window)) == ['', 'A', 'B', '', '重命名模板…', '删除模板…', '分组']
+    assert not menu.group_menus
+    assert [action.isEnabled() for action in menu.filing_menu.actions()] == [True, False, False]
+
+    # With every template filed, the groups open the list.
+    window.project['analysis_templates'] = {'M': filed(template, '电机'), 'H': filed(template, 'HMI')}
+    assert _after_save_command(_menu_texts(window)) == ['', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
+
+    window.project['analysis_templates'] = {}
+    assert _after_save_command(_menu_texts(window)) == [
+        '', '本工程尚无模板', '', '重命名模板…', '删除模板…', '分组']
+    assert not any(action.isEnabled() for action in menu.filing_menu.actions())
+
+
+def test_group_actions_file_rename_merge_and_dissolve(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+    template = configure(window)
+    profile = tmp_path/'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'Loose': template, 'M': template, 'H': template})
+    item_answers, text_answers, group_boxes = [], [], []
+
+    def get_item(*args):
+        if args[5]:                      # the editable box is the group one
+            group_boxes.append((args[3], args[4], args[5]))
+        return item_answers.pop(0), True
+    monkeypatch.setattr(QInputDialog, 'getItem', get_item)
+    monkeypatch.setattr(QInputDialog, 'getText',
+                        lambda *args, **kwargs: (text_answers.pop(0), True))
+    monkeypatch.setattr(QMessageBox, 'question',
+                        lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+
+    def stored_groups():
+        return {name: template.get('group', '') for name, template in
+                load_project(profile)['project']['analysis_templates'].items()}
+
+    item_answers.extend(['M', '电机'])
+    menu.file_template()
+    assert stored_groups() == {'Loose': '', 'M': '电机', 'H': ''}
+    # The group box offers the groups there are with the empty last, editable,
+    # and opens on the template's own.
+    assert group_boxes == [([''], 0, True)]
+
+    item_answers.extend(['H', 'HMI'])
+    menu.file_template()
+    item_answers.extend(['Loose', '电机'])
+    menu.file_template()
+    assert stored_groups() == {'Loose': '电机', 'M': '电机', 'H': 'HMI'}
+    assert group_boxes[-1] == (['电机', 'HMI', ''], 2, True)
+
+    # An empty group files the template out again.
+    item_answers.extend(['H', ''])
+    menu.file_template()
+    assert stored_groups() == {'Loose': '电机', 'M': '电机', 'H': ''}
+    assert 'group' not in load_project(profile)['project']['analysis_templates']['H']
+    assert group_boxes[-1] == (['电机', 'HMI', ''], 1, True)
+    item_answers.extend(['H', 'HMI'])
+    menu.file_template()
+
+    # Renaming moves every template of the group.
+    item_answers.append('电机')
+    text_answers.append('驱动')
+    menu.rename_group()
+    assert stored_groups() == {'Loose': '驱动', 'M': '驱动', 'H': 'HMI'}
+
+    # A name that already exists takes the whole group in.
+    item_answers.append('驱动')
+    text_answers.append('HMI')
+    menu.rename_group()
+    assert stored_groups() == {'Loose': 'HMI', 'M': 'HMI', 'H': 'HMI'}
+    assert menu.groups() == ['HMI']
+
+    item_answers.append('HMI')
+    menu.dissolve_group()
+    assert stored_groups() == {'Loose': '', 'M': '', 'H': ''}
+    assert menu.groups() == []
+
+
+def test_saving_over_a_template_keeps_its_group(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+    template = configure(window)
+    profile = tmp_path/'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': filed(template, '电机')})
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args: ('M', True))
+    monkeypatch.setattr(QMessageBox, 'question',
+                        lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    menu.save_current()
+    stored = load_project(profile)['project']['analysis_templates']['M']
+    assert stored['group'] == '电机' and 'timestamps' not in json.dumps(stored)
+    assert menu.groups() == ['电机']
+
+
+    from PySide6.QtCore import QByteArray, QMimeData
+
+    template = configure(window)
+    profile = tmp_path/'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'Loose': template, 'Motor': filed(template, '电机'),
+                  'HMI': filed(template, 'HMI')})
+    menu.populate()
+
+    class Drop:
+        def __init__(self, name):
+            self._mime = QMimeData()
+            self._mime.setData(analysis_templates._TemplatePopup.MIME_TYPE,
+                               QByteArray(name.encode('utf-8')))
+            self.accepted = False
+
+        def mimeData(self):
+            return self._mime
+
+        def acceptProposedAction(self):
+            self.accepted = True
+
+        def ignore(self):
+            self.accepted = False
+
+    drop = Drop('Loose')
+    menu.group_menus['电机'].dropEvent(drop)
+    stored = load_project(profile)['project']['analysis_templates']
+    assert drop.accepted
+    assert stored['Loose']['group'] == '电机'
+    assert stored['Motor']['group'] == '电机'
+    assert stored['HMI']['group'] == 'HMI'
+    assert list(stored) == ['Loose', 'Motor', 'HMI']
+
+    # The same drag from another group changes only its group field.
+    drop = Drop('HMI')
+    menu.group_menus['电机'].dropEvent(drop)
+    stored = load_project(profile)['project']['analysis_templates']
+    assert drop.accepted and stored['HMI']['group'] == '电机'
+    assert stored['Loose']['group'] == '电机' and stored['Motor']['group'] == '电机'
+
+
+def test_template_group_drop_rejects_stale_or_foreign_payload(window, tmp_path, monkeypatch):
+    from PySide6.QtCore import QByteArray, QMimeData
+
+    template = configure(window)
+    profile = tmp_path/'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'Loose': template, 'Motor': filed(template, '电机')})
+    menu.populate()
+
+    class Drop:
+        def __init__(self, fmt, payload):
+            self._mime = QMimeData()
+            self._mime.setData(fmt, QByteArray(payload))
+            self.accepted = None
+
+        def mimeData(self):
+            return self._mime
+
+        def acceptProposedAction(self):
+            self.accepted = True
+
+        def ignore(self):
+            self.accepted = False
+
+    group = menu.group_menus['电机']
+    same = Drop(analysis_templates._TemplatePopup.MIME_TYPE, b'Motor')
+    group.dropEvent(same)
+    assert same.accepted is True
+    assert load_project(profile)['project']['analysis_templates']['Motor']['group'] == '电机'
+
+    unknown = Drop(analysis_templates._TemplatePopup.MIME_TYPE, b'gone')
+    group.dropEvent(unknown)
+    assert unknown.accepted is False
+    foreign = Drop('text/plain', b'Loose')
+    group.dropEvent(foreign)
+    assert foreign.accepted is False
+
+    group.target_group = 'gone'
+    missing_group = Drop(analysis_templates._TemplatePopup.MIME_TYPE, b'Loose')
+    group.dropEvent(missing_group)
+    assert missing_group.accepted is False
+
+    group.target_group = '电机'
+    before = deepcopy(menu.library())
+    monkeypatch.setattr(menu, 'persist', lambda _library: False)
+    failed = Drop(analysis_templates._TemplatePopup.MIME_TYPE, b'Loose')
+    group.dropEvent(failed)
+    assert failed.accepted is False and menu.library() == before
+
+
+def test_template_menu_drag_source_carries_template_name(window, monkeypatch):
+    from gui import analysis_templates as module
+
+    template = configure(window)
+    window.project['analysis_templates'] = {
+        'Loose': template, 'Motor': filed(template, '电机')}
+    menu = window.template_menu
+    menu.populate()
+    started = []
+
+    def fake_exec(drag, *args, **kwargs):
+        started.append(bytes(drag.mimeData().data(module._TemplatePopup.MIME_TYPE)).decode('utf-8'))
+        return 0
+
+    monkeypatch.setattr(module.QDrag, 'exec', fake_exec)
+    menu.menu_widget._start_template_drag('Loose')
+    menu.group_menus['电机']._start_template_drag('Motor')
+    assert started == ['Loose', 'Motor']
+    assert menu.group_menus['电机'].target_group == '电机'

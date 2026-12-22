@@ -2185,6 +2185,14 @@ class PlotPanel(QWidget):
         selected = [
             new_key if key == old_key else key for key in self.selected_keys()
         ]
+        # The lists are rebuilt without their selection below and get it back
+        # by hand, under the new name.
+        list_keys, anchors = plot_windows.remember_selection(self)
+        list_selection = (
+            [new_key if key == old_key else key for key in list_keys],
+            {window_id: new_key if key == old_key else key
+             for window_id, key in anchors.items()},
+        )
         plotted = self._items[old_key]
         plotted.key = new_key
         self._items = {
@@ -2210,6 +2218,8 @@ class PlotPanel(QWidget):
         self._rebuild_curves(preserve_selection=False, preserve_y_range=True)
         if selected:
             self._restore_selection(selected)
+        plot_windows.restore_selection(self, list_selection)
+        self._refresh_highlight()
         return True
 
     def forget_series(self, key: str) -> None:
@@ -2348,6 +2358,10 @@ class PlotPanel(QWidget):
         preserve_y_range: bool = True,
     ) -> None:
         selected = self.selected_keys() if preserve_selection else []
+        # The window lists are rebuilt below; what they show as selected, and
+        # each list's anchor for the next Shift-click, would go with them.
+        list_selection = (plot_windows.remember_selection(self)
+                          if preserve_selection and self._windows_mode else ([], {}))
         if self._windows_mode and preserve_y_range:
             existing_ranges = {key: list(item.view_box.viewRange()[1]) for key, item in self._items.items()
                                if item.view_box is not None}
@@ -2583,6 +2597,7 @@ class PlotPanel(QWidget):
         self._update_empty_state_ui()
         if selected:
             self._restore_selection(selected)
+        plot_windows.restore_selection(self, list_selection)
         self._refresh_highlight()
         self._setup_mouse_proxy()
         # Points: (re)attach the X-range listener for the new ViewBoxes, then —
@@ -4577,6 +4592,9 @@ class PlotPanel(QWidget):
         if not self._undo_stack:
             return
         before_keys = set(self._items)
+        # Undo takes back the operation, not the selection: the rebuilt lists
+        # get their lit rows back, as the table below keeps its own.
+        list_selection = plot_windows.remember_selection(self)
         snapshot, prev_key = self._undo_stack.pop()
         self._items = snapshot
         windows = self._window_history.pop(id(snapshot), None)
@@ -4584,6 +4602,8 @@ class PlotPanel(QWidget):
             plot_windows.apply_layout(self, windows)
         self._current_key = prev_key if prev_key in snapshot else next(iter(snapshot), None)
         self._rebuild_curves(preserve_selection=False)
+        plot_windows.restore_selection(self, list_selection)
+        self._refresh_highlight()
         self._set_axis_label(self._current_key)
         self._update_empty_state_ui()
         if self._items:

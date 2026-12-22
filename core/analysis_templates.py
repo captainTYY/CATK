@@ -72,6 +72,9 @@ def normalise_windows(windows):
 def normalise_template(value):
     if not isinstance(value, dict) or value.get('kind') != KIND or value.get('schema_version') != 1:
         raise ValueError('Unsupported analysis template')
+    group = value.get('group')
+    if group is not None and (not isinstance(group, str) or not group.strip()):
+        raise ValueError('Invalid template group')
     presentation = value.get('presentation', {})
     if not isinstance(presentation, dict) or not isinstance(value.get('inheritance', []), list) or not isinstance(value.get('dependencies', {}), dict) or not isinstance(value.get('generated_signals', []), list):
         raise ValueError('Invalid analysis template structure')
@@ -125,14 +128,39 @@ def normalise_template(value):
         if any(not isinstance(definition.get(key, ''), str) for key in ('name', 'formula', 'unit')):
             raise ValueError('Invalid template calculated signal')
         definitions.append({key: definition.get(key, '') for key in ('name', 'formula', 'unit')})
-    return dict(kind=KIND, schema_version=1, presentation=view, inheritance=entries,
-                dependencies=dependencies, generated_signals=definitions)
+    template = dict(kind=KIND, schema_version=1, presentation=view, inheritance=entries,
+                    dependencies=dependencies, generated_signals=definitions)
+    if group is not None:
+        template['group'] = group.strip()
+    return template
 
 
 def normalise_library(value):
     if not isinstance(value, dict) or any(not isinstance(name, str) or not name.strip() for name in value):
         raise ValueError('Analysis templates must be a named collection')
     return {name: normalise_template(template) for name, template in value.items()}
+
+
+def grouped_names(library):
+    """Template names by group, ungrouped templates first: [(group, names), …].
+
+    Groups follow their first use and templates keep their library order, so
+    a library without groups lists exactly as it did before groups existed.
+    """
+    sections = {}
+    for name, template in library.items():
+        sections.setdefault(template.get('group', ''), []).append(name)
+    ungrouped = sections.pop('', [])
+    return ([('', ungrouped)] if ungrouped else []) + list(sections.items())
+
+
+def filed(template, group):
+    """A copy of *template* in *group*; an empty name leaves it unfiled."""
+    template = copy.deepcopy(template)
+    template.pop('group', None)
+    if group:
+        template['group'] = group
+    return template
 
 
 def write_library(profile, library, expected=None):

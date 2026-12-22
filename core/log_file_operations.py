@@ -207,6 +207,28 @@ def extract(archive_path, progress=lambda _name: None):
     return result
 
 
+def extract_all(paths, progress=lambda _name: None):
+    """Extract every archive next to itself, as extract() does for one.
+
+    A bad archive is reported and the rest still come out, like paste();
+    cancelling stops at the archive in hand and leaves no half-written tree.
+    """
+    result = Result()
+    paths = list(dict.fromkeys(Path(path) for path in paths))
+    for archive_path in paths:
+        # With several archives a bare member name does not say which one
+        # is being unpacked.
+        report = ((lambda name: progress(f'{archive_path.name} → {name}'))
+                  if len(paths) > 1 else progress)
+        single = extract(archive_path, report)
+        result.paths.extend(single.paths)
+        result.errors.extend(single.errors)
+        if single.cancelled:
+            result.cancelled = True
+            break
+    return result
+
+
 class _SHFILEOPSTRUCTW(ctypes.Structure):
     _fields_ = [
         ('hwnd', ctypes.c_void_p),

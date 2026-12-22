@@ -8,7 +8,9 @@
 from copy import deepcopy
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QRect, QRectF, QMimeData, QPoint, QPointF, QSize, QTimer
+from PySide6.QtCore import (
+    Qt, QRect, QRectF, QMimeData, QPoint, QPointF, QSize, QTimer, QItemSelectionModel,
+)
 from PySide6.QtGui import QActionGroup, QColor, QBrush, QDrag, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QTreeWidget, QTreeWidgetItem,
                               QGraphicsProxyWidget, QGraphicsWidget, QMenu, QInputDialog,
@@ -585,6 +587,44 @@ def clear_selections(panel, *, except_window_id: int | None = None) -> None:
         was_blocked = tree.blockSignals(True)
         try:
             tree.clearSelection()
+        finally:
+            tree.blockSignals(was_blocked)
+
+
+def remember_selection(panel) -> tuple[list[str], dict[int, str]]:
+    """What the window lists show as selected, and each list's anchor row.
+
+    A rebuild replaces every list; this is what restore_selection() puts back.
+    """
+    anchors: dict[int, str] = {}
+    for window_id, (_widget, tree) in panel._window_widgets.items():
+        item = tree.currentItem()
+        if item is not None:
+            anchors[window_id] = str(item.data(0, Qt.ItemDataRole.UserRole))
+    return selected_keys(panel), anchors
+
+
+def restore_selection(panel, selection) -> None:
+    """Light the remembered rows again and put each list's anchor back.
+
+    The table keeps its selection through a rebuild, so the selection stays
+    in force either way; without this the rebuilt lists come back with no
+    row lit, and the next Shift-click has no anchor to extend from. Keys no
+    longer plotted have no row and are skipped.
+    """
+    keys, anchors = selection
+    wanted = set(keys)
+    for window_id, (_widget, tree) in panel._window_widgets.items():
+        was_blocked = tree.blockSignals(True)
+        try:
+            for key, item in tree.rows.items():
+                if key in wanted:
+                    item.setSelected(True)
+            anchor = anchors.get(window_id)
+            if anchor in tree.rows:
+                # The anchor only: NoUpdate leaves the rows above as selected.
+                tree.setCurrentItem(tree.rows[anchor], 0,
+                                    QItemSelectionModel.SelectionFlag.NoUpdate)
         finally:
             tree.blockSignals(was_blocked)
 

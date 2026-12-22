@@ -874,6 +874,118 @@ def test_window_signals_multiselect_delete_and_click_does_not_clear(windows, qap
     assert set(panel.plotted_keys()) == {a.key, b.key, c.key}
 
 
+def _click_list_row(panel, tree, row, modifiers):
+    """A click on *row* of an embedded list, through the view as a user's is."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    point = tree.viewport().mapToGlobal(tree.visualItemRect(tree.topLevelItem(row)).center())
+    QTest.mouseClick(panel.glw.viewport(), Qt.MouseButton.LeftButton, modifiers,
+                     pos=panel.glw.viewport().mapFromGlobal(point))
+
+
+def _list_selection(tree):
+    return [key for key, item in tree.rows.items() if item.isSelected()]
+
+
+def test_window_list_keeps_its_selection_and_anchor_when_rebuilt(windows, qapp):
+    from PySide6.QtCore import Qt
+
+    panel = windows
+    a, b, c, d = series('A'), series('B'), series('C'), series('D')
+    for s in (a, b, c, d):
+        panel.add_series(s.key, s)
+    settle(qapp)
+
+    tree = panel._window_widgets[0][1]
+    _click_list_row(panel, tree, 0, Qt.KeyboardModifier.NoModifier)
+    settle(qapp)
+    _click_list_row(panel, tree, 1, Qt.KeyboardModifier.ShiftModifier)
+    settle(qapp)
+    assert panel.selected_keys() == [a.key, b.key]
+    assert tree.currentItem() is tree.rows[b.key]
+
+    # Everything that rebuilds the lists — a checkbox, a menu action, undo, a
+    # redraw — used to bring them back with no row lit, while the selection
+    # stayed in force and the next Shift-click had no anchor to extend from.
+    for rebuild in (panel.redraw,
+                    lambda: tree.rows[a.key].setCheckState(0, Qt.CheckState.Unchecked)):
+        rebuild()
+        settle(qapp)
+        tree = panel._window_widgets[0][1]
+        assert _list_selection(tree) == [a.key, b.key]
+        assert tree.currentItem() is tree.rows[b.key]
+        assert panel.selected_keys() == [a.key, b.key]
+
+    # The anchor survived too: Shift-clicking D reaches back to B, taking C.
+    _click_list_row(panel, tree, 3, Qt.KeyboardModifier.ShiftModifier)
+    settle(qapp)
+    assert panel.selected_keys() == [a.key, b.key, c.key, d.key]
+
+
+def test_window_list_keeps_its_selection_through_rename_and_undo(windows, qapp):
+    from PySide6.QtCore import Qt
+
+    panel = windows
+    a, b, c = series('A'), series('B'), series('C')
+    for s in (a, b, c):
+        panel.add_series(s.key, s)
+    settle(qapp)
+    tree = panel._window_widgets[0][1]
+    _click_list_row(panel, tree, 0, Qt.KeyboardModifier.NoModifier)
+    settle(qapp)
+    _click_list_row(panel, tree, 1, Qt.KeyboardModifier.ShiftModifier)
+    settle(qapp)
+
+    # Both rebuild without keeping a selection and then hand it back — but
+    # only ever to the table under the lists.
+    renamed = a.key + '2'
+    assert panel.rename_series_key(a.key, renamed)
+    settle(qapp)
+    tree = panel._window_widgets[0][1]
+    assert _list_selection(tree) == [renamed, b.key]
+    assert tree.currentItem() is tree.rows[b.key]
+    assert panel.selected_keys() == [renamed, b.key]
+
+    panel._push_undo()
+    panel._items[c.key].color = '#123456'
+    panel.redraw()
+    settle(qapp)
+    panel.undo()
+    settle(qapp)
+    tree = panel._window_widgets[0][1]
+    assert _list_selection(tree) == [renamed, b.key]
+    assert tree.currentItem() is tree.rows[b.key]
+    assert panel.selected_keys() == [renamed, b.key]
+
+
+def test_window_lists_in_several_windows_get_their_selection_back(windows, qapp):
+    from PySide6.QtCore import QItemSelectionModel, Qt
+
+    panel = windows
+    a, b = series('A'), series('B')
+    panel.add_series(a.key, a)
+    panel.new_window()
+    panel.add_series(b.key, b)
+    settle(qapp)
+
+    # Ctrl keeps the other list's selection; set both the way Ctrl would.
+    for window_id, key in ((0, a.key), (1, b.key)):
+        tree = panel._window_widgets[window_id][1]
+        was_blocked = tree.blockSignals(True)
+        try:
+            tree.rows[key].setSelected(True)
+            tree.setCurrentItem(tree.rows[key], 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+        finally:
+            tree.blockSignals(was_blocked)
+
+    panel.redraw()
+    settle(qapp)
+    first, second = (panel._window_widgets[window_id][1] for window_id in (0, 1))
+    assert _list_selection(first) == [a.key] and first.currentItem() is first.rows[a.key]
+    assert _list_selection(second) == [b.key] and second.currentItem() is second.rows[b.key]
+    assert panel.selected_keys() == [a.key, b.key]
+
+
 def test_same_window_signal_drag_reorders_and_window_handle_reorders_windows(windows, qapp):
     panel = windows
     a, b, c = series('A'), series('B'), series('C')

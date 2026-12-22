@@ -119,3 +119,49 @@ def test_archive_of_same_file_names_in_different_folders_preserves_paths(tmp_pat
     assert not restored.errors
     for folder_name in ('CAN', 'LIN'):
         assert (restored.paths[0] / folder_name / 'Recorder.csv').read_text() == folder_name
+
+
+def _flat_archives(tmp_path, *names):
+    # Each archive unpacks into the folder named after it.
+    for name in names:
+        with zipfile.ZipFile(tmp_path / f'{name}.zip', 'w') as archive:
+            archive.writestr('Recorder.csv', name)
+    return [tmp_path / f'{name}.zip' for name in names]
+
+
+def test_extract_all_unpacks_each_archive_and_keeps_going_after_a_bad_one(tmp_path):
+    first, second = _flat_archives(tmp_path, 'CAN', 'LIN')
+    broken = tmp_path / 'broken.zip'
+    broken.write_bytes(b'bad ZIP')
+    seen = []
+    result = ops.extract_all([first, broken, second, first], progress=seen.append)
+    assert result.paths == [tmp_path / 'CAN', tmp_path / 'LIN']
+    assert len(result.errors) == 1 and result.errors[0].startswith('broken.zip: ')
+    assert (tmp_path / 'CAN' / 'Recorder.csv').read_text() == 'CAN'
+    assert (tmp_path / 'LIN' / 'Recorder.csv').read_text() == 'LIN'
+    assert not (tmp_path / 'broken').exists()
+    # A status line names its archive; the duplicate was not unpacked twice.
+    assert list(dict.fromkeys(seen)) == ['CAN.zip → Recorder.csv', 'LIN.zip → Recorder.csv']
+
+
+def test_extract_all_of_one_archive_reads_like_extract(tmp_path):
+    archive_path, = _flat_archives(tmp_path, 'CAN')
+    seen = []
+    result = ops.extract_all([archive_path], progress=seen.append)
+    assert result.paths == [tmp_path / 'CAN'] and not result.errors
+    assert set(seen) == {'Recorder.csv'}
+
+
+def test_extract_all_cancellation_stops_at_the_archive_in_hand(tmp_path):
+    first, second = _flat_archives(tmp_path, 'CAN', 'LIN')
+    calls = []
+    def cancel(name):
+        calls.append(name)
+        if name.startswith('LIN.zip'):
+            raise ops.Cancelled
+    result = ops.extract_all([first, second], progress=cancel)
+    assert result.cancelled and result.paths == [tmp_path / 'CAN'] and not result.errors
+    assert (tmp_path / 'CAN' / 'Recorder.csv').read_text() == 'CAN'
+    # The cancelled archive leaves no half-written folder.
+    assert not (tmp_path / 'LIN').exists()
+    assert calls[-1].startswith('LIN.zip') and len(calls) == 4
