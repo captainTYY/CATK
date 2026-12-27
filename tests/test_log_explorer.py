@@ -104,6 +104,67 @@ def test_real_double_click_loads_once_and_hiding_survives_log_switch(qapp, tmp_p
         qapp.processEvents()
 
 
+def test_log_explorer_select_file_retries_and_latest_request_wins(qapp, tmp_path):
+    import time
+    from PySide6.QtTest import QTest
+    from gui.log_explorer import LogExplorer
+
+    root = tmp_path / 'logs'
+    root.mkdir()
+    first = root / 'first.csv'
+    second = root / 'second.csv'
+    first.write_text('Timestamps [s],X\n0,1\n', encoding='utf-8')
+    second.write_text('Timestamps [s],X\n0,2\n', encoding='utf-8')
+    explorer = LogExplorer()
+    activated = []
+    explorer.fileActivated.connect(activated.append)
+    try:
+        explorer.set_root(str(root))
+        # Request before QFileSystemModel has necessarily populated the rows,
+        # then supersede it before the deferred retries run.
+        explorer.select_file(first)
+        explorer.select_file(second)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            QTest.qWait(30)
+            current = explorer.tree.currentIndex()
+            if current.isValid() and Path(explorer.model.filePath(current)) == second:
+                break
+        current = explorer.tree.currentIndex()
+        assert current.isValid()
+        assert Path(explorer.model.filePath(current)) == second
+        assert activated == []
+    finally:
+        _stop_file_system_watch(explorer)
+        explorer.close()
+        qapp.processEvents()
+
+
+def test_opening_a_log_outside_the_current_root_remembers_its_parent(
+        qapp, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from gui.main_window import MainWindow
+
+    first_root = tmp_path / 'first'
+    second_root = tmp_path / 'second'
+    first_root.mkdir(); second_root.mkdir()
+    path = second_root / 'run.csv'
+    path.write_text('Timestamps [s],X\n0,1\n', encoding='utf-8')
+    window = MainWindow('Explorer root memory test', 'test')
+    window.log_explorer.set_root(str(first_root))
+    monkeypatch.setattr(window, 'load_data', Mock())
+    try:
+        window.open_measurement_path(str(path))
+        assert window.project['log_root'] == str(second_root.resolve())
+        assert window.log_explorer.root_path == str(second_root.resolve())
+        window.load_data.assert_not_called()
+    finally:
+        _stop_file_system_watch(window.log_explorer)
+        window.close()
+        qapp.processEvents()
+
+
 def _stop_file_system_watch(explorer):
     explorer.set_root('')
     explorer.tree.setRootIndex(explorer.model.index(''))
@@ -763,4 +824,155 @@ def test_log_explorer_shows_modified_date_column_and_sorts_by_date(qapp, tmp_pat
     finally:
         _stop_file_system_watch(explorer)
         explorer.close()
+        qapp.processEvents()
+
+
+def test_recent_log_roots_per_project_persist_and_switch(qapp, tmp_path, monkeypatch):
+    import json
+    from gui.main_window import MainWindow
+
+    monkeypatch.setattr(QMessageBox, 'warning', Mock())
+    monkeypatch.setattr(QMessageBox, 'critical', Mock())
+    kp_a = tmp_path / 'KP31_logs' / 'RunA'
+    kp_b = tmp_path / 'KP31_logs' / 'RunB'
+    kp_c = tmp_path / 'KP31_logs' / 'RunC'
+    e702_a = tmp_path / 'E702_logs' / 'Bench1'
+    for folder in (kp_a, kp_b, kp_c, e702_a):
+        folder.mkdir(parents=True)
+    ext_log = kp_c / 'outside.csv'
+    ext_log.write_text('Timestamps [s],X\n0,1\n', encoding='utf-8')
+
+    window = MainWindow('Recent roots test', 'test')
+    monkeypatch.setattr(window, 'load_data', Mock())
+    try:
+        window.project = {'name': 'KP31', 'log_root': str(kp_a), 'csv_sources': []}
+        window._update_project_label()
+        window.log_explorer._select_recent_root(str(kp_b))
+        window.open_measurement_path(str(ext_log))
+        # Different case on Windows should deduplicate and move to the top.
+        window.log_explorer.rootChanged.emit(str(kp_a).swapcase())
+
+        expected_kp = [str(kp_a.resolve()), str(kp_c.resolve()), str(kp_b.resolve())]
+        assert window.log_explorer.recent_roots == expected_kp
+
+        # Switch to E702: separate bucket.
+        window.project = {'name': 'E702', 'log_root': str(e702_a), 'csv_sources': []}
+        window._update_project_label()
+        assert window.log_explorer.recent_roots == [str(e702_a.resolve())]
+
+        # Switch back to KP31 without an active root, then pick RunB from the menu.
+        window.project = {'name': 'KP31', 'log_root': '', 'csv_sources': []}
+        window._update_project_label()
+        assert window.log_explorer.recent_roots == expected_kp
+        window.log_explorer._populate_recent_menu()
+        actions = [a for a in window.log_explorer.recent_menu.actions() if a.data()]
+        assert not any(a.isChecked() for a in actions)
+        target_action = next(a for a in actions if Path(a.data()) == kp_b.resolve())
+        target_action.trigger()
+        assert window.log_explorer.root_path == str(kp_b.resolve())
+        assert window.project['log_root'] == str(kp_b.resolve())
+        assert window.log_explorer.recent_roots[0] == str(kp_b.resolve())
+        actions = [a for a in window.log_explorer.recent_menu.actions() if a.data()]
+        assert actions[0].isChecked()
+        assert Path(actions[0].data()) == kp_b.resolve()
+        # Session/project dict must not carry recent_log_roots.
+        assert 'recent_log_roots' not in window.project
+        assert 'recent_log_roots' not in window._configuration_dict()
+
+        saved = json.loads(window._user_settings_path.read_text(encoding='utf-8'))
+        assert saved['recent_log_roots']['KP31'][0] == str(kp_b.resolve())
+        assert saved['recent_log_roots']['E702'] == [str(e702_a.resolve())]
+    finally:
+        _stop_file_system_watch(window.log_explorer)
+        window.close()
+        qapp.processEvents()
+
+    # Reopening a fresh MainWindow keeps the per-project history.
+    window2 = MainWindow('Recent roots reload test', 'test')
+    try:
+        window2.project = {'name': 'KP31', 'log_root': '', 'csv_sources': []}
+        window2._update_project_label()
+        assert window2.log_explorer.recent_roots == [
+            str(kp_b.resolve()), str(kp_a.resolve()), str(kp_c.resolve()),
+        ]
+    finally:
+        _stop_file_system_watch(window2.log_explorer)
+        window2.close()
+        qapp.processEvents()
+
+
+def test_recent_log_roots_limit_disambiguation_and_escape(qapp, tmp_path):
+    from gui.main_window import MainWindow
+
+    window = MainWindow('Recent roots limit test', 'test')
+    try:
+        window.project = {'name': 'LimitProj', 'log_root': '', 'csv_sources': []}
+        window._update_project_label()
+        folders = []
+        for idx in range(12):
+            folder = tmp_path / f'grp{idx}' / f'dir{idx}'
+            folder.mkdir(parents=True)
+            folders.append(folder)
+            window._log_root_changed(str(folder))
+        assert len(window.log_explorer.recent_roots) == window.MAX_RECENT_LOG_ROOTS
+        assert window.log_explorer.recent_roots[0] == str(folders[-1].resolve())
+        assert str(folders[0].resolve()) not in window.log_explorer.recent_roots
+        assert str(folders[1].resolve()) not in window.log_explorer.recent_roots
+
+        # Duplicate parent/name labels disambiguate to full paths, and '&' is escaped.
+        dup1 = tmp_path / 'one' / 'same' / 'leaf'
+        dup2 = tmp_path / 'two' / 'same' / 'leaf'
+        amp = tmp_path / 'R&D' / 'A&B'
+        for folder in (dup1, dup2, amp):
+            folder.mkdir(parents=True)
+        window.log_explorer.set_recent_roots([str(dup1), str(dup2), str(amp)])
+        actions = [a for a in window.log_explorer.recent_menu.actions() if a.data()]
+        texts = {a.data(): a.text() for a in actions}
+        assert texts[str(dup1)] == str(dup1)
+        assert texts[str(dup2)] == str(dup2)
+        assert texts[str(amp)] == 'R&&D / A&&B'
+    finally:
+        _stop_file_system_watch(window.log_explorer)
+        window.close()
+        qapp.processEvents()
+
+
+def test_recent_log_roots_missing_prune_and_clear(qapp, tmp_path):
+    import shutil
+    from gui.main_window import MainWindow
+
+    window = MainWindow('Recent roots prune test', 'test')
+    try:
+        keep_dir = tmp_path / 'proj' / 'keep'
+        gone_dir = tmp_path / 'proj' / 'gone'
+        keep_dir.mkdir(parents=True)
+        gone_dir.mkdir(parents=True)
+        window.project = {'name': 'PruneProj', 'log_root': '', 'csv_sources': []}
+        window._update_project_label()
+        window._log_root_changed(str(keep_dir))
+        window._log_root_changed(str(gone_dir))
+
+        shutil.rmtree(gone_dir)
+        window.log_explorer._populate_recent_menu()
+        menu = window.log_explorer.recent_menu
+        path_actions = {a.data(): a for a in menu.actions() if a.data()}
+        assert not path_actions[str(gone_dir.resolve())].isEnabled()
+        assert '（不存在）' in path_actions[str(gone_dir.resolve())].text()
+        assert path_actions[str(keep_dir.resolve())].isEnabled()
+
+        prune_action = next(a for a in menu.actions() if a.text() == '移除不存在的路径')
+        prune_action.trigger()
+        assert window.log_explorer.recent_roots == [str(keep_dir.resolve())]
+        assert all(a.text() != '移除不存在的路径' for a in menu.actions())
+
+        clear_action = next(a for a in menu.actions() if a.text() == '清空最近路径')
+        clear_action.trigger()
+        assert window.log_explorer.recent_roots == []
+        actions = menu.actions()
+        assert len(actions) == 1
+        assert actions[0].text() == '当前项目暂无最近路径'
+        assert not actions[0].isEnabled()
+    finally:
+        _stop_file_system_watch(window.log_explorer)
+        window.close()
         qapp.processEvents()

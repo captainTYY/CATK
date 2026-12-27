@@ -444,11 +444,15 @@ def test_a_change_after_opening_a_configuration_asks(
     assert session_restore.saved_to(session_restore.read(session)) is None
 
 
-def _kept_session(session: Path, measurement: Path, keys, saved_to=None) -> None:
-    session_restore.write(session, {
+def _kept_session(session: Path, measurement: Path, keys, saved_to=None,
+                  project=None) -> None:
+    config = {
         'measurement_path': str(measurement),
         'signals': [{'key': key} for key in keys],
-    }, saved_to)
+    }
+    if project is not None:
+        config['project'] = project
+    session_restore.write(session, config, saved_to)
 
 
 def test_a_start_offers_the_last_session_and_reopen_restores_it(
@@ -466,6 +470,57 @@ def test_a_start_offers_the_last_session_and_reopen_restores_it(
     # Never saved, so still unsaved: closing asks.
     assert window.close()
     asked.assert_called_once()
+
+
+def test_a_start_restores_the_log_explorer_root_and_selected_file(
+        qapp, tmp_path, session, asked, offered, boxes, windows):
+    root = tmp_path / 'logs'
+    root.mkdir()
+    measurement = _csv(root / 'run.csv')
+    _kept_session(session, measurement, [_key(1)],
+                  project={'name': 'E702', 'log_root': str(root)})
+
+    window = windows(show=True)
+    _wait_for(lambda: offered.called and window._thread is None, qapp)
+    _wait_until_idle(window, qapp)
+    _wait_for(
+        lambda: (window.log_explorer.tree.currentIndex().isValid()
+                 and Path(window.log_explorer.model.filePath(
+                     window.log_explorer.tree.currentIndex())) == measurement),
+        qapp,
+    )
+
+    assert window.log_explorer.root_path == str(root.resolve())
+    current = window.log_explorer.tree.currentIndex()
+    assert current.isValid()
+    assert Path(window.log_explorer.model.filePath(current)) == measurement
+    assert window.plot_panel.plotted_keys() == [_key(1)]
+    assert asked.called is False
+    window.close()
+
+
+def test_a_start_derives_log_explorer_root_when_session_has_no_root(
+        qapp, tmp_path, session, asked, offered, boxes, windows):
+    root = tmp_path / 'logs'
+    root.mkdir()
+    measurement = _csv(root / 'run.csv')
+    _kept_session(session, measurement, [_key(1)])
+
+    window = windows(show=True)
+    _wait_for(lambda: offered.called and window._thread is None, qapp)
+    _wait_until_idle(window, qapp)
+    _wait_for(
+        lambda: (window.log_explorer.tree.currentIndex().isValid()
+                 and Path(window.log_explorer.model.filePath(
+                     window.log_explorer.tree.currentIndex())) == measurement),
+        qapp,
+    )
+
+    assert window.log_explorer.root_path == str(root.resolve())
+    current = window.log_explorer.tree.currentIndex()
+    assert current.isValid()
+    assert Path(window.log_explorer.model.filePath(current)) == measurement
+    window.close()
 
 
 def test_a_reopened_session_that_was_saved_is_that_file_again(

@@ -8,16 +8,21 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QByteArray, QMimeData, Qt
 from PySide6.QtGui import QDrag
-from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMessageBox,
-                               QToolButton, QMenu)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                               QMenu, QMessageBox, QPlainTextEdit, QToolButton,
+                               QVBoxLayout)
 
 from core.analysis_templates import (KIND, STYLE_FIELDS, normalise_template,
-                                     normalise_library, write_library, grouped_names, filed)
+                                     normalise_library, write_library, grouped_names,
+                                     filed, summarize_template_diff, format_template_diff,
+                                     has_structural_template_changes)
 from core.calculated_signals import CalculatedSignalManager, formula_references
-from gui import signal_inheritance
+from gui import release_test, signal_inheritance
 
 
 def capture(window):
@@ -146,6 +151,8 @@ def new_blank(window):
 def bind_profile(window, path):
     window._project_profile_path = str(Path(path).resolve()) if path else None
     window._analysis_templates_baseline = None
+    if hasattr(window, 'template_menu'):
+        window.template_menu.clear_active_template()
     if not path:
         return
     try:
@@ -263,6 +270,92 @@ class _TemplatePopup(QMenu):
         event.ignore()
 
 
+class _UpdateTemplateDialog(QDialog):
+    def __init__(self, names, default_name, diff_provider, parent=None):
+        super().__init__(parent)
+        self._diff_provider = diff_provider
+        self.setWindowTitle('更新分析模板')
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        row.addWidget(QLabel('目标模板：'))
+        self.target_combo = QComboBox()
+        self.target_combo.addItems(names)
+        if default_name in names:
+            self.target_combo.setCurrentText(default_name)
+        row.addWidget(self.target_combo, 1)
+        layout.addLayout(row)
+        self.summary_view = QPlainTextEdit()
+        self.summary_view.setReadOnly(True)
+        self.summary_view.setMinimumHeight(160)
+        self.summary_view.setMaximumHeight(280)
+        layout.addWidget(self.summary_view)
+        hint = QLabel('确认后将用当前画布覆盖所选模板，并保留其原有分组。')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox()
+        self.confirm_button = buttons.addButton('确认更新', QDialogButtonBox.ButtonRole.AcceptRole)
+        self.cancel_button = buttons.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        self.confirm_button.setDefault(False)
+        self.cancel_button.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.target_combo.currentTextChanged.connect(self._refresh_summary)
+        self._refresh_summary()
+
+    def selected_name(self) -> str:
+        return self.target_combo.currentText()
+
+    def _refresh_summary(self) -> None:
+        target = self.selected_name()
+        if not target:
+            self.summary_view.clear()
+            return
+        diff = self._diff_provider(target)
+        self.summary_view.setPlainText(format_template_diff(target, diff))
+
+
+class _UnsavedTemplateDialog(QDialog):
+    UPDATE = 'update'
+    DISCARD = 'discard'
+    CANCEL = 'cancel'
+
+    def __init__(self, active_name: str, next_action_text: str, diff: dict, parent=None):
+        super().__init__(parent)
+        self.choice = self.CANCEL
+        self.setWindowTitle('当前模板有未保存改动')
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        hint = QLabel(f'{next_action_text}前，当前模板“{active_name}”有以下未保存改动：')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.summary_view = QPlainTextEdit()
+        self.summary_view.setReadOnly(True)
+        self.summary_view.setMinimumHeight(150)
+        self.summary_view.setMaximumHeight(260)
+        self.summary_view.setPlainText(format_template_diff(active_name, diff))
+        layout.addWidget(self.summary_view)
+        buttons = QDialogButtonBox()
+        self.update_button = buttons.addButton('更新模板并继续', QDialogButtonBox.ButtonRole.AcceptRole)
+        self.discard_button = buttons.addButton('放弃改动并继续', QDialogButtonBox.ButtonRole.DestructiveRole)
+        self.cancel_button = buttons.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        self.update_button.setDefault(False)
+        self.discard_button.setDefault(False)
+        self.cancel_button.setDefault(True)
+        self.update_button.clicked.connect(lambda: self._finish(self.UPDATE, accept=True))
+        self.discard_button.clicked.connect(lambda: self._finish(self.DISCARD, accept=True))
+        self.cancel_button.clicked.connect(lambda: self._finish(self.CANCEL, accept=False))
+        layout.addWidget(buttons)
+
+    def _finish(self, choice: str, *, accept: bool) -> None:
+        self.choice = choice
+        if accept:
+            self.accept()
+        else:
+            self.reject()
+
+
 class TemplateMenu(QToolButton):
     def __init__(self, window):
         super().__init__(window)
@@ -276,9 +369,30 @@ class TemplateMenu(QToolButton):
         # Made once: populate() clears the menu every time it opens.
         self.filing_menu = QMenu('分组', self.menu_widget)
         self.group_menus = {}
+        self._active_template: str | None = None
+        self._active_template_baseline: dict | None = None
+        self.update_action = None
 
     def library(self):
         return self.window.project.get('analysis_templates', {})
+
+    def active_template(self) -> str | None:
+        if self._active_template in self.library():
+            return self._active_template
+        return None
+
+    def reset_active_baseline(self) -> None:
+        self._active_template_baseline = None
+
+    def _capture_active_baseline(self) -> None:
+        try:
+            self._active_template_baseline = capture(self.window)
+        except (OSError, ValueError, TypeError, KeyError):
+            self._active_template_baseline = None
+
+    def clear_active_template(self) -> None:
+        self._active_template = None
+        self._active_template_baseline = None
 
     def groups(self):
         return [group for group, _names in grouped_names(self.library()) if group]
@@ -301,8 +415,13 @@ class TemplateMenu(QToolButton):
         blank.setEnabled(ready)
         save = menu.addAction('保存当前分析为模板…', self.save_current)
         save.setEnabled(ready)
-        menu.addSeparator()
         library = self.library()
+        active = self.active_template()
+        update_label = f'更新模板（{active.replace("&", "&&")}）…' if active else '更新模板…'
+        update = menu.addAction(update_label, self.update_template)
+        update.setEnabled(ready and bool(library))
+        self.update_action = update
+        menu.addSeparator()
         sections = grouped_names(library)
         # An unfiled template sits on the menu itself; a filed one is found
         # one level down, under its group.
@@ -311,6 +430,9 @@ class TemplateMenu(QToolButton):
             action = menu.addAction(name, lambda _checked=False, name=name: self.use(name))
             action.setData(name)
             action.setEnabled(ready)
+            if active == name:
+                action.setCheckable(True)
+                action.setChecked(True)
         if ungrouped and sections:
             menu.addSeparator()
         for group, names in sections:
@@ -322,6 +444,9 @@ class TemplateMenu(QToolButton):
                 action = submenu.addAction(name, lambda _checked=False, name=name: self.use(name))
                 action.setData(name)
                 action.setEnabled(ready)
+                if active == name:
+                    action.setCheckable(True)
+                    action.setChecked(True)
             menu.addMenu(submenu)
         for group in set(self.group_menus) - {group for group, _names in sections}:
             self.group_menus.pop(group).deleteLater()
@@ -357,9 +482,58 @@ class TemplateMenu(QToolButton):
         window._analysis_templates_baseline = deepcopy(library)
         return True
 
+    def _save_template_update(self, target: str, candidate: dict) -> bool:
+        library = self.library()
+        if target not in library:
+            return False
+        updated = deepcopy(library)
+        updated[target] = filed(candidate, updated[target].get('group', ''))
+        try:
+            if self.persist(updated):
+                self._active_template = target
+                self._active_template_baseline = filed(candidate, '')
+                self.window._log(f'Analysis template updated: {target}')
+                return True
+            return False
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            QMessageBox.critical(self.window, '更新模板失败', str(exc))
+            return False
+
+    def _confirm_leave_active_template(self, next_action_text: str) -> bool:
+        if release_test.SCENARIO_FLAG in sys.argv:
+            return True
+        active = self.active_template()
+        if not active or self._active_template_baseline is None:
+            return True
+        if self.window.store is None:
+            return True
+        try:
+            current = capture(self.window)
+        except (OSError, ValueError, TypeError, KeyError):
+            return True
+        if not has_structural_template_changes(self._active_template_baseline, current):
+            return True
+        diff = summarize_template_diff(self._active_template_baseline, current)
+        dialog = _UnsavedTemplateDialog(active, next_action_text, diff, self.window)
+        dialog.exec()
+        if dialog.choice == _UnsavedTemplateDialog.CANCEL:
+            return False
+        if dialog.choice == _UnsavedTemplateDialog.DISCARD:
+            return True
+        return self._save_template_update(active, current)
+
     def start_blank(self):
-        if new_blank(self.window):
-            self.window._log('Blank analysis started (Ctrl+Z to undo).')
+        window = self.window
+        if window.store is None or window._refuse_while_loading('starting a blank analysis'):
+            return
+        if window._calc_thread is not None:
+            QMessageBox.information(window, 'Calculation in progress', 'Wait for the signal calculation to finish.')
+            return
+        if not self._confirm_leave_active_template('新建空白分析'):
+            return
+        if new_blank(window):
+            self.clear_active_template()
+            window._log('Blank analysis started (Ctrl+Z to undo).')
 
     def save_current(self):
         name, ok = QInputDialog.getText(self.window, '保存分析模板', '模板名称')
@@ -375,16 +549,57 @@ class TemplateMenu(QToolButton):
             # in the group it was put in.
             library[name] = filed(template, library[name].get('group', '')) if name in library else template
             if self.persist(library):
+                self._active_template = name
+                self._active_template_baseline = filed(template, '')
                 self.window._log(f'Analysis template saved: {name}')
         except (OSError, ValueError, TypeError, KeyError) as exc:
             QMessageBox.critical(self.window, '保存模板失败', str(exc))
 
-    def use(self, name):
+    def update_template(self):
+        window = self.window
+        library = self.library()
+        if not library:
+            return
+        if window.store is None or window._refuse_while_loading('updating an analysis template'):
+            return
+        if window._calc_thread is not None:
+            QMessageBox.information(window, 'Calculation in progress', 'Wait for the signal calculation to finish.')
+            return
         try:
-            if apply(self.window, self.library()[name]):
-                self.window._log(f'Analysis template applied: {name}')
+            candidate = capture(window)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            QMessageBox.critical(self.window, '应用模板失败', str(exc))
+            QMessageBox.critical(window, '更新模板失败', str(exc))
+            return
+        names = list(library)
+        default_name = self.active_template() or names[0]
+        dialog = _UpdateTemplateDialog(
+            names,
+            default_name,
+            lambda target: summarize_template_diff(library[target], candidate),
+            window,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        target = dialog.selected_name()
+        self._save_template_update(target, candidate)
+
+    def use(self, name):
+        window = self.window
+        if window.store is None or window._refuse_while_loading('applying an analysis template'):
+            return
+        if window._calc_thread is not None:
+            QMessageBox.information(window, 'Calculation in progress', 'Wait for the signal calculation to finish.')
+            return
+        next_label = f'重新加载模板“{name}”' if name == self.active_template() else f'切换到模板“{name}”'
+        if not self._confirm_leave_active_template(next_label):
+            return
+        try:
+            if apply(window, self.library()[name]):
+                self._active_template = name
+                self._capture_active_baseline()
+                window._log(f'Analysis template applied: {name}')
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            QMessageBox.critical(window, '应用模板失败', str(exc))
 
     def choose(self, title):
         return QInputDialog.getItem(self.window, title, '模板', list(self.library()), 0, False)
@@ -401,12 +616,14 @@ class TemplateMenu(QToolButton):
             QMessageBox.information(self.window, '名称已存在', '请选择其他模板名称。')
             return
         library = {name if key == old else key: value for key, value in self.library().items()}
-        self._persist_edit(library)
+        if self._persist_edit(library) and self._active_template == old:
+            self._active_template = name
 
     def delete(self):
         name, ok = self.choose('删除模板')
         if ok and QMessageBox.question(self.window, '删除模板', f'删除“{name}”？') == QMessageBox.StandardButton.Yes:
-            self._persist_edit({key: value for key, value in self.library().items() if key != name})
+            if self._persist_edit({key: value for key, value in self.library().items() if key != name}) and self._active_template == name:
+                self.clear_active_template()
 
     def move_template_to_group(self, name, group):
         """Move one template to *group* and persist the library atomically."""
@@ -479,8 +696,9 @@ class TemplateMenu(QToolButton):
             library[key] = filed(library[key], '')
         self._persist_edit(library)
 
-    def _persist_edit(self, library):
+    def _persist_edit(self, library) -> bool:
         try:
-            self.persist(library)
+            return bool(self.persist(library))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             QMessageBox.critical(self.window, '保存模板失败', str(exc))
+            return False

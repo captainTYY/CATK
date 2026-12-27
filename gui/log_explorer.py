@@ -5,6 +5,7 @@
 # Copyright (c) 2026 Tony Tian (CATK)
 
 """Filesystem-backed log explorer; one active measurement at a time."""
+import os
 from pathlib import Path
 import time
 
@@ -12,8 +13,8 @@ from PySide6.QtCore import Qt, Signal, QDir, QEvent, QMimeData, QProcess, QThrea
 from PySide6.QtGui import QShortcut, QKeySequence, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFileSystemModel, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTreeView,
-    QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QToolButton,
+    QTreeView, QVBoxLayout, QWidget,
 )
 
 from core import log_file_operations as file_ops
@@ -71,9 +72,25 @@ class _LogFileSystemModel(QFileSystemModel):
         return super().data(index, role)
 
 
+def _recent_labels(paths: list[str]) -> list[str]:
+    preliminary = []
+    counts: dict[str, int] = {}
+    for item in paths:
+        p = Path(item)
+        label = f'{p.parent.name} / {p.name}' if p.parent.name else str(p)
+        preliminary.append(label)
+        counts[label] = counts.get(label, 0) + 1
+    return [
+        str(Path(item)) if counts[label] > 1 else label
+        for item, label in zip(paths, preliminary)
+    ]
+
+
 class LogExplorer(QWidget):
     fileActivated = Signal(str)
     rootChanged = Signal(str)
+    recentRootsCleared = Signal()
+    recentRootsPruned = Signal()
     operationCompleted = Signal(str)
     SUFFIXES = ('.blf', '.asc', '.trc', '.mf4', '.mdf', '.csv')
     ARCHIVE_SUFFIXES = ('.zip',)
@@ -83,6 +100,8 @@ class LogExplorer(QWidget):
         self.setObjectName('LogExplorerPanel')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.root_path = ''
+        self._recent_roots: list[str] = []
+        self._selection_request = None
         self._file_job = None
         self._last_file_result = file_ops.Result()
         self.model = _LogFileSystemModel(self)
@@ -129,6 +148,16 @@ class LogExplorer(QWidget):
         self.tree.setVisible(False)
         folder = QPushButton('Open folder…')
         folder.clicked.connect(self.choose_root)
+        self.open_folder_button = folder
+        self.recent_button = QToolButton()
+        self.recent_button.setObjectName('recentRootsButton')
+        self.recent_button.setText('最近路径')
+        self.recent_button.setToolTip('切换当前项目的最近使用日志路径')
+        self.recent_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.recent_menu = QMenu(self)
+        self.recent_menu.setToolTipsVisible(True)
+        self.recent_menu.aboutToShow.connect(self._populate_recent_menu)
+        self.recent_button.setMenu(self.recent_menu)
         self.search = QLineEdit()
         self.search.setPlaceholderText('Filter log filenames')
         self.search.setClearButtonEnabled(True)
@@ -140,8 +169,11 @@ class LogExplorer(QWidget):
         self._empty_stretch.setVisible(True)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         row.addWidget(folder)
+        row.addWidget(self.recent_button)
         row.addStretch()
+        self._populate_recent_menu()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -159,10 +191,63 @@ class LogExplorer(QWidget):
         layout.addWidget(self.operation_status)
         layout.addWidget(self.cancel_operation)
 
+    @property
+    def recent_roots(self) -> list[str]:
+        return list(self._recent_roots)
+
+    def set_recent_roots(self, paths) -> None:
+        self._recent_roots = [
+            str(p) for p in (paths or [])
+            if isinstance(p, str) and p.strip()
+        ]
+        self._populate_recent_menu()
+
+    def _populate_recent_menu(self) -> None:
+        self.recent_menu.clear()
+        if not self._recent_roots:
+            empty = self.recent_menu.addAction('当前项目暂无最近路径')
+            empty.setEnabled(False)
+            return
+        current_norm = os.path.normcase(self.root_path) if self.root_path else ''
+        has_missing = False
+        for path_text, label in zip(self._recent_roots, _recent_labels(self._recent_roots)):
+            exists = Path(path_text).is_dir()
+            text = label.replace('&', '&&')
+            if not exists:
+                text += '（不存在）'
+                has_missing = True
+            action = self.recent_menu.addAction(text)
+            action.setData(path_text)
+            action.setToolTip(path_text)
+            if exists:
+                if current_norm and os.path.normcase(path_text) == current_norm:
+                    action.setCheckable(True)
+                    action.setChecked(True)
+                action.triggered.connect(
+                    lambda _checked=False, target=path_text: self._select_recent_root(target)
+                )
+            else:
+                action.setEnabled(False)
+        self.recent_menu.addSeparator()
+        if has_missing:
+            prune_action = self.recent_menu.addAction('移除不存在的路径')
+            prune_action.triggered.connect(self.recentRootsPruned.emit)
+        clear_action = self.recent_menu.addAction('清空最近路径')
+        clear_action.triggered.connect(self.recentRootsCleared.emit)
+
+    def _select_recent_root(self, path_text: str) -> None:
+        if not Path(path_text).is_dir():
+            QMessageBox.warning(self, '路径不可用', f'目录不存在或无法访问：\n{path_text}')
+            self._populate_recent_menu()
+            return
+        self.set_root(path_text)
+        self.rootChanged.emit(self.root_path)
+
     def set_root(self, path):
         path = str(Path(path).resolve()) if path else ''
         if path == self.root_path:
             return
+        self._selection_request = None
         self.root_path = path
         valid = bool(path) and Path(path).is_dir()
         self.tree.setVisible(valid)
@@ -171,6 +256,8 @@ class LogExplorer(QWidget):
         self.label.setToolTip(path)
         if valid:
             self.tree.setRootIndex(self.model.setRootPath(path))
+        if self._recent_roots:
+            self._populate_recent_menu()
 
     def choose_root(self):
         # Non-native on purpose. The Windows shell folder picker (a COM
@@ -203,11 +290,23 @@ class LogExplorer(QWidget):
             self.fileActivated.emit(path)
 
     def select_file(self, path):
-        if path and self.root_path:
-            index = self.model.index(str(path))
+        target = str(Path(path).resolve()) if path else ''
+        self._selection_request = target or None
+        if not target or not self.root_path:
+            return
+
+        def select_when_ready(attempts_left):
+            if self._selection_request != target or not self.root_path:
+                return
+            index = self.model.index(target)
             if index.isValid():
                 self.tree.setCurrentIndex(index)
                 self.tree.scrollTo(index)
+            if attempts_left:
+                QTimer.singleShot(
+                    100, self, lambda: select_when_ready(attempts_left - 1))
+
+        select_when_ready(8)
 
     def _expand_all(self):
         """Expand the whole tree, including folders that list a moment later.

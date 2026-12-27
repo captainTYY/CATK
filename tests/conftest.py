@@ -65,6 +65,15 @@ def _no_diag_telemetry(monkeypatch):
 def _no_session_restore(monkeypatch):
     monkeypatch.setenv("OSVANTA_SESSION_RESTORE", "0")
 
+
+# Keep per-user settings and temporary configs out of the source tree
+# during test runs so tests never pollute the developer's own configuration.
+@pytest.fixture(autouse=True)
+def _isolate_catk_data_dir(tmp_path, monkeypatch):
+    data_dir = tmp_path / "_catk_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("CATK_DATA_DIR", str(data_dir))
+
 # ── Payload constants (match sample.dbc signal layout) ────────────────────
 # EngineControl 0x100: EngSpeed raw=2400 (0x0960 LE) → 1200.0 rpm; Throttle raw=100 → 50.0 %
 ENG_PAYLOAD  = bytes([0x60, 0x09, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00])

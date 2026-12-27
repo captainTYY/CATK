@@ -293,23 +293,29 @@ def test_template_menu_lists_groups_as_second_level_menus(window):
         'Loose': template, 'M': filed(template, '电机'), 'H': filed(template, 'HMI')}
     # An unfiled template on the menu itself; every group one level down.
     assert _after_save_command(_menu_texts(window)) == [
-        '', 'Loose', '', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
+        '更新模板…', '', 'Loose', '', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
+    assert menu.update_action.isEnabled()
+    assert menu.update_action.data() is None
     assert texts(menu.group_menus['电机']) == ['M'] and texts(menu.group_menus['HMI']) == ['H']
     assert [action.isEnabled() for action in menu.filing_menu.actions()] == [True, True, True]
 
-    # Without groups the menu is the old one, plus the filing entry.
+    # Without groups the menu is the old one, plus the update and filing entries.
     window.project['analysis_templates'] = {'A': template, 'B': template}
-    assert _after_save_command(_menu_texts(window)) == ['', 'A', 'B', '', '重命名模板…', '删除模板…', '分组']
+    assert _after_save_command(_menu_texts(window)) == [
+        '更新模板…', '', 'A', 'B', '', '重命名模板…', '删除模板…', '分组']
+    assert menu.update_action.isEnabled()
     assert not menu.group_menus
     assert [action.isEnabled() for action in menu.filing_menu.actions()] == [True, False, False]
 
     # With every template filed, the groups open the list.
     window.project['analysis_templates'] = {'M': filed(template, '电机'), 'H': filed(template, 'HMI')}
-    assert _after_save_command(_menu_texts(window)) == ['', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
+    assert _after_save_command(_menu_texts(window)) == [
+        '更新模板…', '', '电机', 'HMI', '', '重命名模板…', '删除模板…', '分组']
 
     window.project['analysis_templates'] = {}
     assert _after_save_command(_menu_texts(window)) == [
-        '', '本工程尚无模板', '', '重命名模板…', '删除模板…', '分组']
+        '更新模板…', '', '本工程尚无模板', '', '重命名模板…', '删除模板…', '分组']
+    assert not menu.update_action.isEnabled()
     assert not any(action.isEnabled() for action in menu.filing_menu.actions())
 
 
@@ -511,3 +517,332 @@ def test_template_menu_drag_source_carries_template_name(window, monkeypatch):
     menu.group_menus['电机']._start_template_drag('Motor')
     assert started == ['Loose', 'Motor']
     assert menu.group_menus['电机'].target_group == '电机'
+
+
+def test_template_diff_summary_and_formatting():
+    from core.analysis_templates import summarize_template_diff, format_template_diff
+
+    def make_tpl(signals, windows=None, color='#112233'):
+        entries = [
+            {
+                'key': key,
+                'color': color,
+                'visible': True,
+                'group': '',
+                'axis_visible': True,
+                'own_axis': False,
+                'multistack_id': -1,
+                'line_style': 'solid',
+                'identity': {'key': key, 'source': 'CH1', 'name': name, 'unit': ''},
+                'plotted': True,
+                'selected': False,
+            }
+            for key, name in signals
+        ]
+        if windows is None:
+            windows = [{'id': 0, 'name': '窗口 1', 'axis_mode': 'shared', 'height': 200,
+                        'keys': [k for k, _ in signals], 'y_ranges': {}}]
+        return {
+            'kind': 'osvanta.analysis_template',
+            'schema_version': 1,
+            'presentation': {'plot_type': 'windows', 'window_layout': windows},
+            'inheritance': entries,
+            'dependencies': {},
+            'generated_signals': [],
+        }
+
+    old_tpl = make_tpl([('CH1::A::Sig1', 'Sig1'), ('CH1::A::Sig2', 'Sig2')])
+    same_diff = summarize_template_diff(old_tpl, filed(old_tpl, '分组'))
+    assert same_diff['has_changes'] is False
+    assert '完全一致' in format_template_diff('T', same_diff)
+
+    style_tpl = make_tpl([('CH1::A::Sig1', 'Sig1'), ('CH1::A::Sig2', 'Sig2')], color='#445566')
+    style_diff = summarize_template_diff(old_tpl, style_tpl)
+    assert style_diff['has_changes'] is True
+    assert style_diff['added'] == [] and style_diff['removed'] == []
+    assert '显示样式有改动' in format_template_diff('T', style_diff)
+
+    changed_tpl = make_tpl(
+        [('CH1::A::Sig1', 'Sig1'), ('CH1::B::Sig1', 'Sig1'), ('CH1::A::Sig3', 'Sig3')],
+        windows=[
+            {'id': 0, 'name': '窗口 1', 'axis_mode': 'shared', 'height': 200, 'keys': ['CH1::A::Sig1'], 'y_ranges': {}},
+            {'id': 1, 'name': '窗口 2', 'axis_mode': 'shared', 'height': 200, 'keys': ['CH1::B::Sig1', 'CH1::A::Sig3'], 'y_ranges': {}},
+        ],
+    )
+    diff = summarize_template_diff(old_tpl, changed_tpl)
+    assert diff['old_count'] == 2 and diff['new_count'] == 3
+    assert diff['old_windows'] == 1 and diff['new_windows'] == 2
+    assert diff['added'] == ['Sig1 (CH1::B::Sig1)', 'Sig3']
+    assert diff['removed'] == ['Sig2']
+    assert diff['empty_overwrite'] is False
+    text = format_template_diff('T', diff)
+    assert '信号数量：2 → 3' in text
+    assert '窗口数量：1 → 2' in text
+    assert '+ Sig1 (CH1::B::Sig1)' in text
+    assert '+ Sig3' in text
+    assert '- Sig2' in text
+
+    empty_tpl = make_tpl([], windows=[{'id': 0, 'name': '窗口 1', 'axis_mode': 'shared', 'height': 200, 'keys': [], 'y_ranges': {}}])
+    empty_diff = summarize_template_diff(old_tpl, empty_tpl)
+    assert empty_diff['empty_overwrite'] is True
+    assert '⚠ 警告' in format_template_diff('T', empty_diff)
+
+
+def test_update_template_tracks_active_shows_diff_and_requires_confirmation(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    window._reset_for_new_measurement()
+    window._on_worker_finished(make_store(names=('Target', 'Feedback', 'Extra'), value=10))
+    window.btn_windows.setChecked(True)
+    window.add_signal_to_plot('CH1::A::Target')
+    tpl_other = analysis_templates.capture(window)
+    window.plot_panel.new_window()
+    window.add_signal_to_plot('CH1::A::Feedback')
+    tpl_motor = analysis_templates.capture(window)
+
+    profile = tmp_path / 'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': filed(tpl_motor, '电机'), 'Other': tpl_other})
+
+    menu.use('M')
+    assert menu.active_template() == 'M'
+    menu.populate()
+    assert menu.update_action.text() == '更新模板（M）…'
+    assert menu.update_action.data() is None
+    motor_action = next(a for a in menu.group_menus['电机'].actions() if a.text() == 'M')
+    assert motor_action.isChecked()
+
+    # Add Extra and remove Feedback so diff has both additions and removals.
+    window.plot_panel.remove_series('CH1::A::Feedback')
+    window.add_signal_to_plot('CH1::A::Extra')
+
+    observed = []
+    answer = [QDialog.DialogCode.Rejected]
+
+    def fake_exec(dialog):
+        default_text = dialog.summary_view.toPlainText()
+        selected = dialog.selected_name()
+        is_cancel_default = dialog.cancel_button.isDefault() and not dialog.confirm_button.isDefault()
+        dialog.target_combo.setCurrentText('Other')
+        other_text = dialog.summary_view.toPlainText()
+        dialog.target_combo.setCurrentText(selected)
+        observed.append((selected, default_text, other_text, is_cancel_default))
+        return answer[0]
+
+    monkeypatch.setattr(analysis_templates._UpdateTemplateDialog, 'exec', fake_exec)
+
+    before_saved = load_project(profile)['project']['analysis_templates']['M']
+    menu.update_template()
+    assert observed
+    selected, default_text, other_text, is_cancel_default = observed[-1]
+    assert selected == 'M'
+    assert is_cancel_default is True
+    assert '+ Extra' in default_text
+    assert '- Feedback' in default_text
+    assert '目标模板：Other' in other_text
+    assert load_project(profile)['project']['analysis_templates']['M'] == before_saved
+
+    # Confirm update: writes new signals, preserves group, keeps active template.
+    answer[0] = QDialog.DialogCode.Accepted
+    menu.update_template()
+    stored = load_project(profile)['project']['analysis_templates']['M']
+    stored_keys = [entry['key'] for entry in stored['inheritance']]
+    assert 'CH1::A::Extra' in stored_keys
+    assert 'CH1::A::Feedback' not in stored_keys
+    assert stored['group'] == '电机'
+    assert menu.active_template() == 'M'
+    assert 'Analysis template updated: M' in window.log_box.toPlainText()
+
+
+def test_active_template_updates_on_rename_delete_blank_and_rebind(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+
+    template = configure(window)
+    profile = tmp_path / 'profile.json'
+    other_profile = tmp_path / 'other.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    save_project(other_profile, {'name': 'P717'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': template})
+
+    menu.use('M')
+    assert menu.active_template() == 'M'
+
+    monkeypatch.setattr(QInputDialog, 'getItem', lambda *args, **kwargs: ('M', True))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('M2', True))
+    menu.rename()
+    assert menu.active_template() == 'M2'
+
+    monkeypatch.setattr(QInputDialog, 'getItem', lambda *args, **kwargs: ('M2', True))
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    menu.delete()
+    assert menu.active_template() is None
+
+    menu.persist({'M': template})
+    menu.use('M')
+    assert menu.active_template() == 'M'
+    menu.start_blank()
+    assert menu.active_template() is None
+
+    menu.use('M')
+    assert menu.active_template() == 'M'
+    analysis_templates.bind_profile(window, other_profile)
+    assert menu.active_template() is None
+
+
+def test_structural_change_ignores_zoom_height_and_visibility(window, tmp_path, monkeypatch):
+    from core.analysis_templates import has_structural_template_changes
+
+    window._reset_for_new_measurement()
+    window._on_worker_finished(make_store(names=('Target', 'Feedback', 'Extra'), value=10))
+    window.btn_windows.setChecked(True)
+    window.add_signal_to_plot('CH1::A::Target')
+    tpl_other = analysis_templates.capture(window)
+    window.plot_panel.new_window()
+    window.add_signal_to_plot('CH1::A::Feedback')
+    tpl_motor = analysis_templates.capture(window)
+
+    profile = tmp_path / 'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': tpl_motor, 'Other': tpl_other})
+    menu.use('M')
+
+    # Adjust Y range, height, and curve visibility: not structural changes.
+    view = window.plot_panel._items['CH1::A::Target'].view_box
+    if view is not None:
+        view.setYRange(0, 500, padding=0)
+    window.plot_panel._window_specs[0]['height'] = 333
+    window.plot_panel._window_specs[0]['height_is_manual'] = True
+    window.plot_panel._items['CH1::A::Target'].visible = False
+    adjusted = analysis_templates.capture(window)
+    assert has_structural_template_changes(menu._active_template_baseline, adjusted) is False
+
+    prompted = []
+    monkeypatch.setattr(
+        analysis_templates._UnsavedTemplateDialog,
+        'exec',
+        lambda self: (prompted.append(self.summary_view.toPlainText()), 0)[1],
+    )
+    menu.use('Other')
+    assert prompted == []
+    assert menu.active_template() == 'Other'
+
+    # Returning to M, then moving a signal to a new window counts as structural.
+    menu.use('M')
+    window.plot_panel._items['CH1::A::Feedback'].window_id = 0
+    moved = analysis_templates.capture(window)
+    assert has_structural_template_changes(menu._active_template_baseline, moved) is True
+
+
+def test_switching_template_prompts_on_unsaved_changes_with_three_choices(window, tmp_path, monkeypatch):
+    window._reset_for_new_measurement()
+    window._on_worker_finished(make_store(names=('Target', 'Feedback', 'Extra'), value=10))
+    window.btn_windows.setChecked(True)
+    window.add_signal_to_plot('CH1::A::Target')
+    tpl_other = analysis_templates.capture(window)
+    window.plot_panel.new_window()
+    window.add_signal_to_plot('CH1::A::Feedback')
+    tpl_motor = analysis_templates.capture(window)
+
+    profile = tmp_path / 'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': filed(tpl_motor, '电机'), 'Other': tpl_other})
+    menu.use('M')
+    window.add_signal_to_plot('CH1::A::Extra')
+
+    dialog_cls = analysis_templates._UnsavedTemplateDialog
+    choice = [dialog_cls.CANCEL]
+    seen_texts = []
+
+    def fake_exec(self):
+        assert self.cancel_button.isDefault()
+        assert not self.update_button.isDefault()
+        assert not self.discard_button.isDefault()
+        seen_texts.append(self.summary_view.toPlainText())
+        self.choice = choice[0]
+        return 1 if self.choice != dialog_cls.CANCEL else 0
+
+    monkeypatch.setattr(dialog_cls, 'exec', fake_exec)
+
+    # 1. Cancel: stay on M with Extra, M untouched on disk.
+    menu.use('Other')
+    assert seen_texts and '+ Extra' in seen_texts[-1]
+    assert menu.active_template() == 'M'
+    assert 'CH1::A::Extra' in window.plot_panel.plotted_keys()
+    assert 'CH1::A::Extra' not in [e['key'] for e in load_project(profile)['project']['analysis_templates']['M']['inheritance']]
+
+    # 2. Discard: switch to Other, M untouched on disk.
+    choice[0] = dialog_cls.DISCARD
+    menu.use('Other')
+    assert menu.active_template() == 'Other'
+    assert window.plot_panel.plotted_keys() == ['CH1::A::Target']
+    assert 'CH1::A::Extra' not in [e['key'] for e in load_project(profile)['project']['analysis_templates']['M']['inheritance']]
+
+    # 3. Update & continue: save Extra into M (keeping group), then switch to Other.
+    menu.use('M')
+    window.add_signal_to_plot('CH1::A::Extra')
+    choice[0] = dialog_cls.UPDATE
+    menu.use('Other')
+    stored_m = load_project(profile)['project']['analysis_templates']['M']
+    assert stored_m['group'] == '电机'
+    assert 'CH1::A::Extra' in [e['key'] for e in stored_m['inheritance']]
+    assert menu.active_template() == 'Other'
+    assert window.plot_panel.plotted_keys() == ['CH1::A::Target']
+
+
+def test_start_blank_prompts_on_unsaved_changes_and_skips_in_release_test(window, tmp_path, monkeypatch):
+    from gui import release_test
+
+    window._reset_for_new_measurement()
+    window._on_worker_finished(make_store(names=('Target', 'Feedback', 'Extra'), value=10))
+    window.btn_windows.setChecked(True)
+    window.add_signal_to_plot('CH1::A::Target')
+    tpl_other = analysis_templates.capture(window)
+    window.plot_panel.new_window()
+    window.add_signal_to_plot('CH1::A::Feedback')
+    tpl_motor = analysis_templates.capture(window)
+
+    profile = tmp_path / 'profile.json'
+    save_project(profile, {'name': 'E702'}, {'channels': {}}, {})
+    analysis_templates.bind_profile(window, profile)
+    menu = window.template_menu
+    menu.persist({'M': filed(tpl_motor, '电机'), 'Other': tpl_other})
+    menu.use('M')
+    window.add_signal_to_plot('CH1::A::Extra')
+
+    dialog_cls = analysis_templates._UnsavedTemplateDialog
+    choice = [dialog_cls.CANCEL]
+    monkeypatch.setattr(
+        dialog_cls,
+        'exec',
+        lambda self: (setattr(self, 'choice', choice[0]), 1 if choice[0] != dialog_cls.CANCEL else 0)[1],
+    )
+
+    menu.start_blank()
+    assert menu.active_template() == 'M'
+    assert 'CH1::A::Extra' in window.plot_panel.plotted_keys()
+
+    choice[0] = dialog_cls.UPDATE
+    menu.start_blank()
+    assert menu.active_template() is None
+    assert window.plot_panel.plotted_keys() == []
+    stored_m = load_project(profile)['project']['analysis_templates']['M']
+    assert stored_m['group'] == '电机'
+    assert 'CH1::A::Extra' in [e['key'] for e in stored_m['inheritance']]
+
+    # In release-test mode, leave confirmation is bypassed without prompting.
+    menu.use('M')
+    window.add_signal_to_plot('CH1::A::Extra')
+    monkeypatch.setattr('sys.argv', ['app.py', release_test.SCENARIO_FLAG, 'scenario.json'])
+    prompted = []
+    monkeypatch.setattr(dialog_cls, 'exec', lambda self: (prompted.append(True), 0)[1])
+    menu.use('Other')
+    assert prompted == []
+    assert menu.active_template() == 'Other'

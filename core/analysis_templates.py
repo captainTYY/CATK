@@ -163,6 +163,100 @@ def filed(template, group):
     return template
 
 
+def summarize_template_diff(old_template, new_template) -> dict:
+    """Compare two templates ignoring their filing group."""
+    old_norm = filed(normalise_template(old_template), '')
+    new_norm = filed(normalise_template(new_template), '')
+    raw_names: dict[str, str] = {}
+    name_counts: dict[str, int] = {}
+    for entry in (*old_norm['inheritance'], *new_norm['inheritance']):
+        key = entry['key']
+        if key in raw_names:
+            continue
+        raw_name = (entry.get('identity') or {}).get('name') or key
+        raw_names[key] = raw_name
+        name_counts[raw_name] = name_counts.get(raw_name, 0) + 1
+    display_name = {
+        key: f'{raw_name} ({key})' if name_counts[raw_name] > 1 else raw_name
+        for key, raw_name in raw_names.items()
+    }
+    old_keys = [entry['key'] for entry in old_norm['inheritance']]
+    new_keys = [entry['key'] for entry in new_norm['inheritance']]
+    old_set, new_set = set(old_keys), set(new_keys)
+    added = [display_name[key] for key in new_keys if key not in old_set]
+    removed = [display_name[key] for key in old_keys if key not in new_set]
+    old_windows = len(old_norm['presentation'].get('window_layout', []))
+    new_windows = len(new_norm['presentation'].get('window_layout', []))
+    return {
+        'old_count': len(old_keys),
+        'new_count': len(new_keys),
+        'added': added,
+        'removed': removed,
+        'old_windows': old_windows,
+        'new_windows': new_windows,
+        'has_changes': old_norm != new_norm,
+        'empty_overwrite': bool(old_keys) and not new_keys,
+    }
+
+
+def format_template_diff(name: str, diff: dict, *, max_items: int = 10) -> str:
+    """Format a template diff dictionary into a readable confirmation summary."""
+    lines: list[str] = []
+    if diff['empty_overwrite']:
+        lines.append(
+            f'⚠ 警告：当前画布没有信号，确认更新将清空模板“{name}”中的全部 {diff["old_count"]} 个信号！'
+        )
+        lines.append('')
+    lines.append(f'目标模板：{name}')
+    if diff['old_count'] == diff['new_count']:
+        lines.append(f'信号数量：{diff["new_count"]}')
+    else:
+        lines.append(f'信号数量：{diff["old_count"]} → {diff["new_count"]}')
+    if diff['old_windows'] != diff['new_windows']:
+        lines.append(f'窗口数量：{diff["old_windows"]} → {diff["new_windows"]}')
+    if diff['added']:
+        lines.append(f'新增信号（{len(diff["added"])}）：')
+        for item in diff['added'][:max_items]:
+            lines.append(f'  + {item}')
+        if len(diff['added']) > max_items:
+            lines.append(f'  … 其余 {len(diff["added"]) - max_items} 个')
+    if diff['removed']:
+        lines.append(f'移除信号（{len(diff["removed"])}）：')
+        for item in diff['removed'][:max_items]:
+            lines.append(f'  - {item}')
+        if len(diff['removed']) > max_items:
+            lines.append(f'  … 其余 {len(diff["removed"]) - max_items} 个')
+    if not diff['has_changes']:
+        lines.append('当前分析与该模板完全一致，无改动。')
+    elif not diff['added'] and not diff['removed']:
+        lines.append('信号列表未增删，窗口布局、坐标范围或显示样式有改动。')
+    return '\n'.join(lines)
+
+
+def _structural_fingerprint(template: dict) -> tuple:
+    signal_keys = tuple(entry['key'] for entry in template['inheritance'])
+    windows = tuple(
+        (window['name'], window['axis_mode'], tuple(window['keys']))
+        for window in template['presentation'].get('window_layout', [])
+    )
+    generated = tuple(
+        (item['name'], item['formula'], item['unit'])
+        for item in template['generated_signals']
+    )
+    return (signal_keys, windows, generated)
+
+
+def has_structural_template_changes(baseline_template, current_template) -> bool:
+    """Return True when signals, window layout structure, or formulas differ.
+
+    Deliberately ignores group filing, Y axis zoom ranges, window heights,
+    and curve visibility so everyday viewing adjustments never trigger warnings.
+    """
+    base_norm = normalise_template(baseline_template)
+    curr_norm = normalise_template(current_template)
+    return _structural_fingerprint(base_norm) != _structural_fingerprint(curr_norm)
+
+
 def write_library(profile, library, expected=None):
     """Only update this profile's template collection, preserving its paths."""
     path = Path(profile)

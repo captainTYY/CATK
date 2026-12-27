@@ -367,6 +367,7 @@ class MainWindow(QMainWindow):
         self._build_shortcuts()
         self._update_action_states()  # grey-out on startup
         self._set_ready_status()
+        self._sync_recent_log_roots()
 
         # Hidden diagnostics feature — Ctrl+Shift+A. No menu/toolbar entry.
         # Disable with env var OSVANTA_DIAGNOSTICS=0.
@@ -403,6 +404,8 @@ class MainWindow(QMainWindow):
         self.log_explorer.fileActivated.connect(lambda path: self.open_measurement_path(path, auto_decode=True))
         self.log_explorer.operationCompleted.connect(self._log)
         self.log_explorer.rootChanged.connect(self._log_root_changed)
+        self.log_explorer.recentRootsCleared.connect(self._clear_recent_log_roots)
+        self.log_explorer.recentRootsPruned.connect(self._prune_recent_log_roots)
         self.signal_tree = SignalTreeWidget()
         self.signal_tree.setStyleSheet(SIGNAL_TREE_QSS)
         self.plot_panel = PlotPanel()
@@ -1208,6 +1211,7 @@ class MainWindow(QMainWindow):
         # so the currently loaded measurement survives.
         if not self._accept_measurement_content(path):
             return
+        self._remember_measurement_root(path)
         temporary_handoff = (
             self._capture_temporary_plot_configuration()
             or self._temporary_plot_handoff
@@ -1575,6 +1579,8 @@ class MainWindow(QMainWindow):
         self._pending_plot_axis_override = {}
         self._pending_plot_multistack = {}
         self._pending_plot_type = None
+        if hasattr(self, 'template_menu'):
+            self.template_menu.reset_active_baseline()
         self._release_store()
         self.diagnostics_box.clear()
         self._update_measurement_tab(
@@ -2468,14 +2474,125 @@ class MainWindow(QMainWindow):
         if self._calc_thread is None:
             self._plot_calculated_signals()
 
+    RECENT_LOG_ROOTS_SETTING = 'recent_log_roots'
+    MAX_RECENT_LOG_ROOTS = 10
+    DEFAULT_RECENT_PROJECT_KEY = '__default__'
+
     def _update_project_label(self) -> None:
         self.log_explorer.set_root(self.project.get('log_root', ''))
         name = self.project.get('name') or '离线观察'
         self.playback.project_label.setText(name)
         self.playback.project_label.setToolTip(f'Active project: {name}')
+        root_path = self.log_explorer.root_path
+        if root_path and Path(root_path).is_dir():
+            self._record_recent_log_root(root_path)
+        else:
+            self._sync_recent_log_roots()
+
+    def _remember_measurement_root(self, path: str, *, persist: bool = True) -> None:
+        """Keep the explorer rooted where the remembered measurement lives."""
+        if not path:
+            return
+        measurement = Path(path).resolve()
+        root_text = self.log_explorer.root_path
+        root = Path(root_text).resolve() if root_text else None
+        if root is not None and root.is_dir() and (measurement == root or root in measurement.parents):
+            return
+        root = measurement.parent
+        if persist:
+            self.project['log_root'] = str(root)
+        self.log_explorer.set_root(str(root))
+        self._record_recent_log_root(str(root))
 
     def _log_root_changed(self, path):
         self.project['log_root'] = path
+        self._record_recent_log_root(path)
+
+    def _recent_log_roots_key(self) -> str:
+        name = str((self.project or {}).get('name', '')).strip()
+        if name:
+            return name
+        profile = getattr(self, '_project_profile_path', None)
+        if profile:
+            filename = Path(profile).name
+            if filename.lower().endswith('.osvanta_project.json'):
+                return filename[:-len('.osvanta_project.json')].strip() or self.DEFAULT_RECENT_PROJECT_KEY
+            return Path(profile).stem.strip() or self.DEFAULT_RECENT_PROJECT_KEY
+        return self.DEFAULT_RECENT_PROJECT_KEY
+
+    def _read_recent_log_roots_map(self) -> dict[str, list[str]]:
+        raw = read_setting(self._user_settings_path, self.RECENT_LOG_ROOTS_SETTING, {})
+        if not isinstance(raw, dict):
+            return {}
+        result: dict[str, list[str]] = {}
+        for key, items in raw.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(items, list):
+                continue
+            seen: set[str] = set()
+            cleaned: list[str] = []
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                norm = os.path.normcase(item)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                cleaned.append(item)
+                if len(cleaned) >= self.MAX_RECENT_LOG_ROOTS:
+                    break
+            result[key] = cleaned
+        return result
+
+    def _write_recent_log_roots_map(self, mapping: dict[str, list[str]]) -> None:
+        try:
+            write_setting(self._user_settings_path, self.RECENT_LOG_ROOTS_SETTING, mapping)
+        except OSError:
+            pass
+
+    def _sync_recent_log_roots(self) -> list[str]:
+        roots = self._read_recent_log_roots_map().get(self._recent_log_roots_key(), [])
+        self.log_explorer.set_recent_roots(roots)
+        return roots
+
+    def _record_recent_log_root(self, path: str) -> None:
+        if not path:
+            self._sync_recent_log_roots()
+            return
+        resolved = str(Path(path).resolve())
+        if not Path(resolved).is_dir():
+            self._sync_recent_log_roots()
+            return
+        mapping = self._read_recent_log_roots_map()
+        key = self._recent_log_roots_key()
+        existing = mapping.get(key, [])
+        resolved_norm = os.path.normcase(resolved)
+        updated = [resolved] + [item for item in existing if os.path.normcase(item) != resolved_norm]
+        updated = updated[:self.MAX_RECENT_LOG_ROOTS]
+        if updated != existing:
+            mapping[key] = updated
+            self._write_recent_log_roots_map(mapping)
+        self.log_explorer.set_recent_roots(updated)
+
+    def _clear_recent_log_roots(self) -> None:
+        mapping = self._read_recent_log_roots_map()
+        key = self._recent_log_roots_key()
+        if key in mapping:
+            del mapping[key]
+            self._write_recent_log_roots_map(mapping)
+        self.log_explorer.set_recent_roots([])
+
+    def _prune_recent_log_roots(self) -> None:
+        mapping = self._read_recent_log_roots_map()
+        key = self._recent_log_roots_key()
+        existing = mapping.get(key, [])
+        pruned = [item for item in existing if Path(item).is_dir()]
+        if pruned != existing:
+            if pruned:
+                mapping[key] = pruned
+            else:
+                mapping.pop(key, None)
+            self._write_recent_log_roots_map(mapping)
+        self.log_explorer.set_recent_roots(pruned)
 
     def save_playback_blf(self):
         if not self.store or not getattr(self.store, 'cloud_blf_path', None):
@@ -2690,6 +2807,10 @@ class MainWindow(QMainWindow):
             profile_path = str(Path(path).parent / profile_path)
         analysis_templates.bind_profile(self, profile_path)
         self._update_project_label()
+        if cfg_mpath:
+            if not self.project.get('log_root'):
+                self._remember_measurement_root(cfg_mpath, persist=False)
+            self.log_explorer.select_file(cfg_mpath)
         self.playback.apply_config(data.get('playback'))
         panels = data.get('panels', {})
         self._signals_window_visible = bool(panels.get('signals_visible', True))
